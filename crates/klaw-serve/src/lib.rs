@@ -48,6 +48,10 @@ pub struct LawVersion {
     pub promulgated: Option<String>,
     pub effective: String,
     pub valid: String,
+    #[serde(default)]
+    pub defect_count: usize,
+    #[serde(default)]
+    pub grade_counts: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +100,79 @@ pub struct VerifyFinding {
     /// 표시 동일 발견이 몇 건 합쳐졌는지 (#930). 1이면 중복 없음.
     #[serde(default = "default_merged_count")]
     pub merged_count: u64,
+    /// 해석된 법령명(응답 표시용).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub law_name: Option<String>,
+}
+
+/// 선택적 보조 파일 `citation_edges.jsonl` 의 한 행.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CitationEdgeRow {
+    pub src_law_id: String,
+    pub dst_law_id: String,
+    #[serde(default)]
+    pub art_ref: String,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub has_dangling: bool,
+}
+
+/// 선택적 보조 파일 `structural_findings.jsonl` 의 한 행(StoredConflict / VerifyFinding 양쪽 호환).
+#[derive(Debug, Clone, Deserialize)]
+struct SupplementalFindingRow {
+    #[serde(default, alias = "law_id")]
+    law_a: String,
+    #[serde(default, alias = "peer_law_id")]
+    law_b: Option<String>,
+    #[serde(default, alias = "finding_kind")]
+    conflict_kind: String,
+    #[serde(default)]
+    grade: String,
+    #[serde(default)]
+    lean_theorem: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    art_a: String,
+    #[serde(default)]
+    art_b: String,
+    #[serde(default)]
+    snap_date: Option<String>,
+}
+
+/// `GET /v1/laws/{id}/graph` 의 법령 노드.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphLawNode {
+    pub law_id: String,
+    pub name: String,
+    pub level: String,
+    pub kind: String,
+    pub relation: String,
+    pub defect_count: usize,
+    pub grade_counts: BTreeMap<String, usize>,
+}
+
+/// `GET /v1/laws/{id}/graph` 의 법령 간선.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphLawEdge {
+    pub from: String,
+    pub to: String,
+    pub relation: String,
+    pub article_ref: String,
+    pub has_defect: bool,
+    pub grade: String,
+    pub summary: String,
+}
+
+/// `GET /v1/laws/{id}/graph` 응답.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LawGraphResponse {
+    pub center: GraphLawNode,
+    pub nodes: Vec<GraphLawNode>,
+    pub edges: Vec<GraphLawEdge>,
+    pub total_neighbors: usize,
+    pub defective_neighbors: usize,
 }
 
 fn default_merged_count() -> u64 {
@@ -261,6 +338,68 @@ pub struct CaseCitedLaw {
     pub level: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CaseAuditSummaryCounts {
+    pub cited_articles: usize,
+    pub valid_count: usize,
+    pub defect_or_missing_count: usize,
+    pub omitted_hint_count: usize,
+    pub divergent_peer_cases: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmittedRelatedHint {
+    pub kind: String,
+    pub label: String,
+    pub law_id: String,
+    pub reason: String,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatuteCheckItem {
+    pub raw_citation: String,
+    pub resolved_law_id: String,
+    pub law_name: String,
+    pub article_label: String,
+    pub status: String,
+    pub status_reason: String,
+    pub article_excerpt: String,
+    pub article_findings: Vec<VerifyFinding>,
+    pub omitted_related: Vec<OmittedRelatedHint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerCaseComparisonItem {
+    pub law_id: String,
+    pub case_no: String,
+    pub case_name: String,
+    pub court: String,
+    pub decided_on: Option<String>,
+    pub outcome: String,
+    pub outcome_label: String,
+    pub is_divergent: bool,
+    pub shared_citations: Vec<String>,
+    pub holding_excerpt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PeerComparisons {
+    pub same_outcome_count: usize,
+    pub divergent_outcome_count: usize,
+    pub peers: Vec<PeerCaseComparisonItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CaseStatutoryAudit {
+    pub overall_verdict: String,
+    pub this_case_outcome: String,
+    pub this_case_outcome_label: String,
+    pub summary_counts: CaseAuditSummaryCounts,
+    pub statute_checks: Vec<StatuteCheckItem>,
+    pub peer_comparisons: PeerComparisons,
+}
+
 /// 판례 상세 (`GET /v1/cases/{law_id}`, #922).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaseDetail {
@@ -277,6 +416,8 @@ pub struct CaseDetail {
     pub sections: Vec<CaseSection>,
     pub cited_laws: Vec<CaseCitedLaw>,
     pub findings: Vec<VerifyFinding>,
+    #[serde(default)]
+    pub statutory_audit: CaseStatutoryAudit,
 }
 
 // ============================================================
@@ -315,7 +456,29 @@ pub fn parse_iso_date(s: &str) -> Result<(i32, u32, u32), String> {
     Ok((y, m, d))
 }
 
-/// `YYYYMMDD` 또는 `YYYY-MM-DD` 문자열을 ISO `YYYY-MM-DD`로 정규화한다.
+/// 법령명 정규화(공백·낫표 제거, 영문 소문자화).
+pub fn normalize_law_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '「' | '」' | '『' | '』'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// 단기 연도(`4200..=4350`)를 서기(`year - 2333`)로 변환한다.
+fn normalize_dangi_iso(iso: &str) -> Option<String> {
+    let (mut y, m, d) = parse_iso_date(iso).ok()?;
+    if (4200..=4350).contains(&y) {
+        y -= 2333;
+        let converted = format!("{y:04}-{m:02}-{d:02}");
+        if parse_iso_date(&converted).is_ok() {
+            return Some(converted);
+        }
+        return None;
+    }
+    Some(iso.to_string())
+}
+
+/// `YYYYMMDD` 또는 `YYYY-MM-DD` 문자열을 ISO `YYYY-MM-DD`로 정규화한다(단기 연도 자동 변환 포함).
 pub fn normalize_date_str(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -325,11 +488,7 @@ pub fn normalize_date_str(raw: &str) -> Option<String> {
     // 빠른 경로: 흔한 두 형태는 분리자 필터·format 없이 바로 처리한다(검색 색인 구축이
     // 법령마다 이 함수를 부른다, 로드맵 S3).
     if b.len() == 10 && b[4] == b'-' && b[7] == b'-' {
-        return if parse_iso_date(trimmed).is_ok() {
-            Some(trimmed.to_string())
-        } else {
-            None
-        };
+        return normalize_dangi_iso(trimmed);
     }
     if b.len() == 8 && b.iter().all(|c| c.is_ascii_digit()) {
         let mut out = String::with_capacity(10);
@@ -338,18 +497,12 @@ pub fn normalize_date_str(raw: &str) -> Option<String> {
         out.push_str(&trimmed[4..6]);
         out.push('-');
         out.push_str(&trimmed[6..8]);
-        return if parse_iso_date(&out).is_ok() {
-            Some(out)
-        } else {
-            None
-        };
+        return normalize_dangi_iso(&out);
     }
     let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.len() == 8 {
         let cand = format!("{}-{}-{}", &digits[0..4], &digits[4..6], &digits[6..8]);
-        if parse_iso_date(&cand).is_ok() {
-            return Some(cand);
-        }
+        return normalize_dangi_iso(&cand);
     }
     None
 }
@@ -2278,11 +2431,23 @@ pub struct LawSearchEntry {
 pub struct LawDerived {
     pub manifest_by_id: BTreeMap<String, LawManifestRow>,
     pub bare_to_law_id: BTreeMap<String, String>,
+    /// 정규화된 법령명(공백·낫표 제거) -> 대표 `law_id`.
+    pub name_to_law_id: BTreeMap<String, String>,
+    /// `law_id` -> 원 법령명.
+    pub law_id_to_name: BTreeMap<String, String>,
+    /// `law_id` -> (결함 건수, 등급별 건수).
+    pub law_defect_counts: BTreeMap<String, (usize, BTreeMap<String, usize>)>,
     pub law_search_index: Vec<LawSearchEntry>,
     /// 검색 색인의 3-바이트 부분열 역색인(로드맵 S3-후속 2).
     pub law_trigrams: LawSearchTrigramIndex,
     /// 검색 색인의 종류별 항목 목록(로드맵 S3-후속 2).
     pub law_kinds: LawKindIndex,
+}
+
+/// 판례 인용 조문 역색인(`(canonical_law_key, jo) -> Vec<case_law_id>`) 및 판례 결론 캐시.
+pub struct CaseCitationIndex {
+    pub by_article: BTreeMap<(String, u32), Vec<String>>,
+    pub outcomes: BTreeMap<String, (&'static str, &'static str)>,
 }
 
 /// 법령 검색 색인의 3-바이트 트라이그램 역색인(로드맵 S3-후속 2).
@@ -2934,7 +3099,11 @@ pub struct ServeState {
     law_derived: OnceLock<Result<LawDerived, String>>,
     /// 판례 메타데이터 맵(`cases.v{N}.jsonl`, #922). 첫 판례 질의 때 한 번만 읽는다.
     case_meta: OnceLock<Result<BTreeMap<String, StoredCaseMeta>, String>>,
+    /// 판례 인용 조문 역색인. 첫 판례 감사 때 한 번만 만든다.
+    case_citation_index: OnceLock<Result<CaseCitationIndex, String>>,
     pub abrv_to_law_id: BTreeMap<String, String>,
+    /// 선택적 보조 인용 간선(`citation_edges.jsonl`).
+    pub citation_edges: Vec<CitationEdgeRow>,
     /// 규범 조회 백킹(`lazy` 지연 적재 + LRU / `eager` 전량 상주).
     pub norms: NormBacking,
     /// 기동 뒤 규범 파일 페이지 워밍을 할지(로드맵 S3-후속 3).
@@ -3122,8 +3291,51 @@ impl ServeState {
                 art_a: c.art_a,
                 art_b: c.art_b,
                 merged_count: 1,
+                law_name: None,
             });
         }
+        let structural_path = store_dir.join("structural_findings.jsonl");
+        if structural_path.is_file() {
+            let extra_rows: Vec<SupplementalFindingRow> = load_jsonl_vec(&structural_path)?;
+            for row in extra_rows {
+                if row.law_a.trim().is_empty() {
+                    continue;
+                }
+                let grade = match row.grade.as_str() {
+                    "A" | "B" | "C" | "M" => row.grade,
+                    _ => "M".into(),
+                };
+                let peer = row
+                    .law_b
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let row_snap = row
+                    .snap_date
+                    .as_deref()
+                    .and_then(normalize_date_str)
+                    .unwrap_or_else(|| snap_iso.clone());
+                findings.push(VerifyFinding {
+                    id: (findings.len() + 1) as u64,
+                    snap_date: row_snap,
+                    law_id: row.law_a,
+                    peer_law_id: peer,
+                    finding_kind: normalize_finding_kind(&row.conflict_kind),
+                    grade,
+                    lean_theorem: row.lean_theorem,
+                    summary: row.summary,
+                    art_a: row.art_a,
+                    art_b: row.art_b,
+                    merged_count: 1,
+                    law_name: None,
+                });
+            }
+        }
+        let citation_edges_path = store_dir.join("citation_edges.jsonl");
+        let citation_edges: Vec<CitationEdgeRow> = if citation_edges_path.is_file() {
+            load_jsonl_vec(&citation_edges_path)?
+        } else {
+            Vec::new()
+        };
         if let Some(Plane2Backend::Snapshot(snap)) = &plane2 {
             if findings.is_empty() && !snap.findings.is_empty() {
                 findings = snap.findings.clone();
@@ -3173,7 +3385,9 @@ impl ServeState {
             store_dir: store_dir.to_path_buf(),
             law_derived: OnceLock::new(),
             case_meta: OnceLock::new(),
+            case_citation_index: OnceLock::new(),
             abrv_to_law_id,
+            citation_edges,
             norms,
             norms_prefetch_requested: norms_prefetch_use,
             norms_prefetch_state: Mutex::new(if norms_prefetch_use {
@@ -3222,6 +3436,7 @@ impl ServeState {
                     &self.manifest,
                     &self.graph,
                     &self.abrv_to_law_id,
+                    &self.findings,
                 )
             })
             .as_ref()
@@ -3654,27 +3869,411 @@ impl ServeState {
     /// 사전 정규화된 `law_search_index`와 그 트라이그램 역색인을 쓴다(로드맵 S3-후속 2).
     /// 역색인으로 좁힌 후보만 `contains` 로 확인하고, 2바이트 이하 질의는 종전 선형 스캔으로 처리한다.
     pub fn search_laws(&self, q: &str, kind: &str, limit: usize) -> Result<Vec<&LawVersion>, String> {
+        self.search_laws_filtered(q, kind, false, None, limit)
+    }
+
+    /// 결함 보유 법령(`defective_only`) 및 등급(`grade=A|B|C|M`) 필터를 지원하는 법령 검색.
+    pub fn search_laws_filtered(
+        &self,
+        q: &str,
+        kind: &str,
+        defective_only: bool,
+        grade: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<&LawVersion>, String> {
         let derived = self.law_derived()?;
-        Ok(search_law_entries(
-            &derived.law_search_index,
-            &derived.law_trigrams,
-            &derived.law_kinds,
-            q,
-            kind,
-            limit,
-        ))
+        if !defective_only && grade.is_none() {
+            return Ok(search_law_entries(
+                &derived.law_search_index,
+                &derived.law_trigrams,
+                &derived.law_kinds,
+                q,
+                kind,
+                limit,
+            ));
+        }
+        let needle = q.trim().to_ascii_lowercase();
+        let kind_lc = kind.trim().to_ascii_lowercase();
+        let mut matched: Vec<&LawVersion> = derived
+            .law_search_index
+            .iter()
+            .filter(|e| {
+                if defective_only && e.version.defect_count == 0 {
+                    return false;
+                }
+                if let Some(g) = grade {
+                    if e.version.grade_counts.get(g).copied().unwrap_or(0) == 0 {
+                        return false;
+                    }
+                }
+                law_search_entry_matches(e, &needle, &kind_lc)
+            })
+            .map(|e| &e.version)
+            .collect();
+        if needle.is_empty() {
+            matched.sort_by(|a, b| {
+                b.defect_count
+                    .cmp(&a.defect_count)
+                    .then_with(|| a.law_id.cmp(&b.law_id))
+            });
+        }
+        matched.truncate(limit);
+        Ok(matched)
     }
 
     fn plane1_law_version(&self, raw_id: &str) -> Result<Option<LawVersion>, String> {
         let d = self.law_derived()?;
-        Ok(plane1_law_version_in(
+        let Some(mut v) = plane1_law_version_in(
             &self.manifest,
             &self.graph,
             &d.manifest_by_id,
             &d.bare_to_law_id,
             &self.abrv_to_law_id,
             raw_id,
-        ))
+        ) else {
+            return Ok(None);
+        };
+        if let Some((cnt, grades)) = d.law_defect_counts.get(&v.law_id) {
+            v.defect_count = *cnt;
+            v.grade_counts = grades.clone();
+        }
+        Ok(Some(v))
+    }
+
+    /// `GET /v1/laws/{id}/graph?defective_only=true|false`:
+    /// (a) 그래프 간선 + `citation_edges.jsonl`, (b) 교차 법령 `findings`,
+    /// (c) 법령 체계(`OO법` <-> `시행령` <-> `시행규칙`), (d) 조문 내 `「타법명」` 언급을 통합한다.
+    pub fn law_graph(
+        &self,
+        raw_id: &str,
+        defective_only: bool,
+    ) -> Result<Option<LawGraphResponse>, String> {
+        let d = self.law_derived()?;
+        let lid = self
+            .resolve_finding_law_id(raw_id)?
+            .unwrap_or_else(|| resolve_plane1_law_id_in(&self.graph, &d.bare_to_law_id, &self.abrv_to_law_id, raw_id));
+        let Some(center_idx) = self.graph.find_law_idx(&lid) else {
+            return Ok(None);
+        };
+        let Some(center_ref) = self.graph.law(center_idx as usize) else {
+            return Ok(None);
+        };
+        let center_id = center_ref.law_id.to_string();
+        let (center_kind, center_level) =
+            classify_kind_and_level(center_ref.kind, center_ref.name, center_ref.law_id);
+        let (c_def, c_grades) = d
+            .law_defect_counts
+            .get(&center_id)
+            .cloned()
+            .unwrap_or_default();
+        let center = GraphLawNode {
+            law_id: center_id.clone(),
+            name: center_ref.name.to_string(),
+            level: center_level,
+            kind: center_kind,
+            relation: "center".into(),
+            defect_count: c_def,
+            grade_counts: c_grades,
+        };
+
+        let mut neighbor_rel: BTreeMap<String, String> = BTreeMap::new();
+        let mut edges: Vec<GraphLawEdge> = Vec::new();
+        let mut seen_edge: BTreeSet<(String, String, String, String, bool)> = BTreeSet::new();
+
+        let mut push_edge = |from: String,
+                             to: String,
+                             relation: String,
+                             article_ref: String,
+                             has_defect: bool,
+                             grade: String,
+                             summary: String| {
+            if from == to {
+                return;
+            }
+            let neighbor_id = if from == center_id {
+                to.clone()
+            } else if to == center_id {
+                from.clone()
+            } else {
+                return;
+            };
+            neighbor_rel
+                .entry(neighbor_id)
+                .or_insert_with(|| relation.clone());
+            let key = (
+                from.clone(),
+                to.clone(),
+                relation.clone(),
+                article_ref.clone(),
+                has_defect,
+            );
+            if seen_edge.insert(key) {
+                edges.push(GraphLawEdge {
+                    from,
+                    to,
+                    relation,
+                    article_ref,
+                    has_defect,
+                    grade,
+                    summary,
+                });
+            }
+        };
+
+        // (a) Plane 1 CSR out_edges / in_edges + optional citation_edges.jsonl
+        for (target, meta) in self.graph.out_edges(center_idx) {
+            if let Some(dst) = self.graph.law(target as usize) {
+                let rel = edge_kind_str(meta.kind).to_string();
+                push_edge(
+                    center_id.clone(),
+                    dst.law_id.to_string(),
+                    rel,
+                    String::new(),
+                    false,
+                    String::new(),
+                    String::new(),
+                );
+            }
+        }
+        for src_idx in self.graph.in_sources(center_idx) {
+            if let Some(src) = self.graph.law(src_idx as usize) {
+                push_edge(
+                    src.law_id.to_string(),
+                    center_id.clone(),
+                    "referenced_by".into(),
+                    String::new(),
+                    false,
+                    String::new(),
+                    String::new(),
+                );
+            }
+        }
+        for ce in &self.citation_edges {
+            let src = self
+                .resolve_finding_law_id(&ce.src_law_id)?
+                .unwrap_or_else(|| ce.src_law_id.clone());
+            let dst = self
+                .resolve_finding_law_id(&ce.dst_law_id)?
+                .unwrap_or_else(|| ce.dst_law_id.clone());
+            if src == center_id || dst == center_id {
+                push_edge(
+                    src,
+                    dst,
+                    "citation".into(),
+                    ce.art_ref.clone(),
+                    ce.has_dangling,
+                    if ce.has_dangling { "A".into() } else { String::new() },
+                    if ce.has_dangling {
+                        format!("미해결 인용 간선 ({}건)", ce.count.max(1))
+                    } else {
+                        String::new()
+                    },
+                );
+            }
+        }
+
+        // (b) 교차 법령 findings
+        for f in &self.findings {
+            let res_a = self.resolve_finding_law_id(&f.law_id)?;
+            let res_b = match f.peer_law_id.as_deref() {
+                Some(p) if !p.trim().is_empty() => self.resolve_finding_law_id(p)?,
+                _ => None,
+            };
+            match (res_a.as_deref(), res_b.as_deref()) {
+                (Some(a), Some(b)) if a == center_id && b != center_id => {
+                    let art_ref = if !f.art_a.is_empty() && !f.art_b.is_empty() {
+                        format!("{} ↔ {}", f.art_a, f.art_b)
+                    } else if !f.art_a.is_empty() {
+                        f.art_a.clone()
+                    } else {
+                        f.art_b.clone()
+                    };
+                    push_edge(
+                        center_id.clone(),
+                        b.to_string(),
+                        "conflict".into(),
+                        art_ref,
+                        true,
+                        f.grade.clone(),
+                        f.summary.clone(),
+                    );
+                }
+                (Some(a), Some(b)) if b == center_id && a != center_id => {
+                    let art_ref = if !f.art_a.is_empty() && !f.art_b.is_empty() {
+                        format!("{} ↔ {}", f.art_a, f.art_b)
+                    } else if !f.art_b.is_empty() {
+                        f.art_b.clone()
+                    } else {
+                        f.art_a.clone()
+                    };
+                    push_edge(
+                        a.to_string(),
+                        center_id.clone(),
+                        "conflict".into(),
+                        art_ref,
+                        true,
+                        f.grade.clone(),
+                        f.summary.clone(),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // (c) 법령 체계(OO법 <-> OO법 시행령 <-> OO법 시행규칙)
+        let base_name = center
+            .name
+            .trim()
+            .strip_suffix("시행규칙")
+            .or_else(|| center.name.trim().strip_suffix("시행령"))
+            .unwrap_or(center.name.trim())
+            .trim();
+        if !base_name.is_empty() {
+            let candidates = [
+                (base_name.to_string(), "parent_statute"),
+                (format!("{base_name} 시행령"), "subordinate_decree"),
+                (format!("{base_name} 시행규칙"), "subordinate_rule"),
+            ];
+            for (cand_name, rel) in candidates {
+                let norm_k = normalize_law_name(&cand_name);
+                if let Some(other_id) = d.name_to_law_id.get(&norm_k) {
+                    if other_id != &center_id {
+                        let (from, to) = if rel == "parent_statute" {
+                            (other_id.clone(), center_id.clone())
+                        } else {
+                            (center_id.clone(), other_id.clone())
+                        };
+                        push_edge(
+                            from,
+                            to,
+                            rel.into(),
+                            String::new(),
+                            false,
+                            String::new(),
+                            String::new(),
+                        );
+                    }
+                }
+            }
+        }
+
+        // (d) 조문 내 「타법명」 언급
+        if let Some(norms) = self.norms.get_law(&center_id)? {
+            for n in norms.iter() {
+                let mut rest = n.text.as_str();
+                while let Some(start) = rest.find('「') {
+                    let after_open = &rest[start + '「'.len_utf8()..];
+                    let Some(end) = after_open.find('」') else {
+                        break;
+                    };
+                    let mentioned = after_open[..end].trim();
+                    rest = &after_open[end + '」'.len_utf8()..];
+                    if mentioned.is_empty() {
+                        continue;
+                    }
+                    let norm_k = normalize_law_name(mentioned);
+                    if let Some(other_id) = d.name_to_law_id.get(&norm_k) {
+                        if other_id != &center_id {
+                            let art_ref = if n.jo > 0 {
+                                if n.jo_br > 0 {
+                                    format!("제{}조의{}", n.jo, n.jo_br)
+                                } else {
+                                    format!("제{}조", n.jo)
+                                }
+                            } else {
+                                String::new()
+                            };
+                            push_edge(
+                                center_id.clone(),
+                                other_id.clone(),
+                                "mention".into(),
+                                art_ref,
+                                false,
+                                String::new(),
+                                String::new(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 이웃 노드 빌드 및 결함 집계
+        let mut defect_edge_neighbors: BTreeSet<String> = BTreeSet::new();
+        for e in &edges {
+            if e.has_defect {
+                let nb = if e.from == center_id { &e.to } else { &e.from };
+                defect_edge_neighbors.insert(nb.clone());
+            }
+        }
+
+        let mut all_nodes: Vec<(bool, GraphLawNode)> = Vec::with_capacity(neighbor_rel.len());
+        let mut defective_neighbors = 0usize;
+        for (nid, rel) in &neighbor_rel {
+            let (name, level, kind) = if let Some(idx) = self.graph.find_law_idx(nid) {
+                if let Some(n) = self.graph.law(idx as usize) {
+                    let (k, l) = classify_kind_and_level(n.kind, n.name, n.law_id);
+                    (n.name.to_string(), l, k)
+                } else {
+                    (
+                        d.law_id_to_name.get(nid).cloned().unwrap_or_else(|| nid.clone()),
+                        String::new(),
+                        String::new(),
+                    )
+                }
+            } else {
+                (
+                    d.law_id_to_name.get(nid).cloned().unwrap_or_else(|| nid.clone()),
+                    String::new(),
+                    String::new(),
+                )
+            };
+            let (dc, gc) = d.law_defect_counts.get(nid).cloned().unwrap_or_default();
+            let has_def_edge = defect_edge_neighbors.contains(nid);
+            if dc > 0 || has_def_edge {
+                defective_neighbors += 1;
+            }
+            all_nodes.push((
+                has_def_edge,
+                GraphLawNode {
+                    law_id: nid.clone(),
+                    name,
+                    level,
+                    kind,
+                    relation: rel.clone(),
+                    defect_count: dc,
+                    grade_counts: gc,
+                },
+            ));
+        }
+
+        let total_neighbors = all_nodes.len();
+        if defective_only {
+            all_nodes.retain(|(has_def_edge, n)| n.defect_count > 0 || *has_def_edge);
+        }
+        all_nodes.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.defect_count.cmp(&a.1.defect_count))
+                .then_with(|| a.1.law_id.cmp(&b.1.law_id))
+        });
+        all_nodes.truncate(24);
+        let kept_ids: BTreeSet<String> = all_nodes.iter().map(|(_, n)| n.law_id.clone()).collect();
+        let nodes: Vec<GraphLawNode> = all_nodes.into_iter().map(|(_, n)| n).collect();
+        let edges: Vec<GraphLawEdge> = edges
+            .into_iter()
+            .filter(|e| {
+                (e.from == center_id && kept_ids.contains(&e.to))
+                    || (e.to == center_id && kept_ids.contains(&e.from))
+            })
+            .collect();
+
+        Ok(Some(LawGraphResponse {
+            center,
+            nodes,
+            edges,
+            total_neighbors,
+            defective_neighbors,
+        }))
     }
 
     /// Plane 1 조문 목록. 규범 백킹이 지연 적재면 그 법령의 규범만 읽는다.
@@ -3764,9 +4363,44 @@ impl ServeState {
             .map_err(|e| e.clone())
     }
 
+    /// 판례 인용 조문 역색인(`OnceLock`). 첫 판례 감사 때 한 번만 만든다.
+    fn case_citation_index(&self) -> Result<&CaseCitationIndex, String> {
+        self.case_citation_index
+            .get_or_init(|| {
+                let meta = self.case_meta()?;
+                let derived = self.law_derived()?;
+                let mut by_article: BTreeMap<(String, u32), Vec<String>> = BTreeMap::new();
+                let mut outcomes: BTreeMap<String, (&'static str, &'static str)> = BTreeMap::new();
+                for (cid, m) in meta {
+                    let out = classify_case_outcome(&m.holding, &[], &m.judgment_type);
+                    outcomes.insert(cid.clone(), out);
+                    let src = if !m.cited_statutes.trim().is_empty() {
+                        m.cited_statutes.as_str()
+                    } else {
+                        m.holding.as_str()
+                    };
+                    let mut seen_keys: BTreeSet<(String, u32)> = BTreeSet::new();
+                    for (law_name, jo, _jo_br, _raw) in extract_statute_citations(src) {
+                        let norm = normalize_law_name(&law_name);
+                        let key = derived
+                            .name_to_law_id
+                            .get(&norm)
+                            .cloned()
+                            .or_else(|| self.abrv_to_law_id.get(&law_name).cloned())
+                            .unwrap_or(norm);
+                        if seen_keys.insert((key.clone(), jo)) {
+                            by_article.entry((key, jo)).or_default().push(cid.clone());
+                        }
+                    }
+                }
+                Ok(CaseCitationIndex { by_article, outcomes })
+            })
+            .as_ref()
+            .map_err(|e| e.clone())
+    }
+
     /// 판례 검색(#922). 사건번호·사건명·법원·판시사항·이름·id 부분 문자열 매칭,
-    /// 선고일 내림차순(사건번호 정확 일치가 먼저). 메타데이터가 없는 세대에서도
-    /// 이름·id만으로 검색된다.
+    /// 선고일 내림차순(사건번호 정확 일치가 먼저, 단기 연도 정규화 기준 정렬).
     pub fn search_cases(
         &self,
         q: &str,
@@ -3804,16 +4438,18 @@ impl ServeState {
                 }
             }
             let decided_raw = m.map(|x| x.decided_on.clone()).unwrap_or_default();
+            let decided_iso = normalize_date_str(&decided_raw);
+            let sort_date = decided_iso.clone().unwrap_or_default();
             let holding = m.map(|x| x.holding.as_str()).unwrap_or("");
             hits.push((
                 !needle.is_empty() && case_no.to_ascii_lowercase() == needle,
-                decided_raw.clone(),
+                sort_date,
                 CaseSummary {
                     law_id: entry.version.law_id.clone(),
                     case_no,
                     case_name: m.map(|x| x.case_name.clone()).unwrap_or_default(),
                     court: m.map(|x| x.court.clone()).unwrap_or_default(),
-                    decided_on: normalize_date_str(&decided_raw),
+                    decided_on: decided_iso,
                     judgment_type: m.map(|x| x.judgment_type.clone()).unwrap_or_default(),
                     case_type: m.map(|x| x.case_type.clone()).unwrap_or_default(),
                     holding_excerpt: holding.chars().take(160).collect(),
@@ -3835,7 +4471,7 @@ impl ServeState {
         Ok(CaseListResponse { total, items })
     }
 
-    /// 판례 상세(#922). 메타데이터·본문 절·인용 법령(그래프 간선)·발견을 모은다.
+    /// 판례 상세(#922). 메타데이터·본문 절·인용 법령(그래프 간선)·발견·법령 정합성 감사를 모은다.
     pub fn case_detail(&self, raw_id: &str) -> Result<Option<CaseDetail>, String> {
         let lid = self.resolve_plane1_law_id(raw_id)?;
         let Some(idx) = self.graph.find_law_idx(&lid) else {
@@ -3907,21 +4543,356 @@ impl ServeState {
             .cloned()
             .collect();
 
+        let holding = m.map(|x| x.holding.clone()).unwrap_or_default();
+        let cited_statutes = m.map(|x| x.cited_statutes.clone()).unwrap_or_default();
+        let judgment_type = m.map(|x| x.judgment_type.clone()).unwrap_or_default();
+
+        let statutory_audit = self.build_case_statutory_audit(
+            node.law_id,
+            &holding,
+            &cited_statutes,
+            &judgment_type,
+            &sections,
+        )?;
+
         Ok(Some(CaseDetail {
             law_id: node.law_id.to_string(),
             case_no,
             case_name: m.map(|x| x.case_name.clone()).unwrap_or_default(),
             court: m.map(|x| x.court.clone()).unwrap_or_default(),
             decided_on: m.and_then(|x| normalize_date_str(&x.decided_on)),
-            judgment_type: m.map(|x| x.judgment_type.clone()).unwrap_or_default(),
+            judgment_type,
             case_type: m.map(|x| x.case_type.clone()).unwrap_or_default(),
-            holding: m.map(|x| x.holding.clone()).unwrap_or_default(),
-            cited_statutes: m.map(|x| x.cited_statutes.clone()).unwrap_or_default(),
+            holding,
+            cited_statutes,
             cited_cases: m.map(|x| x.cited_cases.clone()).unwrap_or_default(),
             sections,
             cited_laws: cited.into_values().collect(),
             findings,
+            statutory_audit,
         }))
+    }
+
+    fn build_case_statutory_audit(
+        &self,
+        case_law_id: &str,
+        holding: &str,
+        cited_statutes: &str,
+        judgment_type: &str,
+        sections: &[CaseSection],
+    ) -> Result<CaseStatutoryAudit, String> {
+        let derived = self.law_derived()?;
+        let (this_outcome, this_outcome_label) =
+            classify_case_outcome(holding, sections, judgment_type);
+
+        // 인용 조문 추출(cited_statutes 우선, 이어서 holding + sections)
+        let mut raw_cites = extract_statute_citations(cited_statutes);
+        raw_cites.extend(extract_statute_citations(holding));
+        for sec in sections {
+            raw_cites.extend(extract_statute_citations(&sec.text));
+        }
+
+        // 중복 제거 및 전체 본문 텍스트 준비(단서·인접조문·시행령 언급 여부 검사)
+        let mut full_case_text = String::with_capacity(holding.len() + cited_statutes.len() + 256);
+        full_case_text.push_str(cited_statutes);
+        full_case_text.push('\n');
+        full_case_text.push_str(holding);
+        for sec in sections {
+            full_case_text.push('\n');
+            full_case_text.push_str(&sec.text);
+        }
+
+        let mut dedup_cites: Vec<(String, u32, u16, String)> = Vec::new();
+        let mut seen_cite: BTreeSet<(String, u32, u16)> = BTreeSet::new();
+        for (lname, jo, jo_br, raw) in raw_cites {
+            let norm = normalize_law_name(&lname);
+            if norm.is_empty() || jo == 0 {
+                continue;
+            }
+            if seen_cite.insert((norm, jo, jo_br)) {
+                dedup_cites.push((lname, jo, jo_br, raw));
+            }
+        }
+        dedup_cites.truncate(32);
+
+        let mut statute_checks: Vec<StatuteCheckItem> = Vec::with_capacity(dedup_cites.len());
+        let mut valid_count = 0usize;
+        let mut defect_or_missing_count = 0usize;
+        let mut omitted_hint_count = 0usize;
+        let mut audit_keys: Vec<(String, u32, String)> = Vec::new();
+
+        for (lname, jo, jo_br, raw_citation) in &dedup_cites {
+            let article_label = if *jo_br > 0 {
+                format!("제{}조의{}", jo, jo_br)
+            } else {
+                format!("제{}조", jo)
+            };
+            let norm_name = normalize_law_name(lname);
+            let resolved_id = derived
+                .name_to_law_id
+                .get(&norm_name)
+                .cloned()
+                .or_else(|| self.abrv_to_law_id.get(lname.as_str()).cloned())
+                .or_else(|| self.resolve_finding_law_id(lname).ok().flatten());
+
+            let peer_key = resolved_id.clone().unwrap_or_else(|| norm_name.clone());
+            audit_keys.push((peer_key, *jo, format!("{} {}", lname, article_label)));
+
+            let Some(rid) = resolved_id else {
+                defect_or_missing_count += 1;
+                statute_checks.push(StatuteCheckItem {
+                    raw_citation: raw_citation.clone(),
+                    resolved_law_id: String::new(),
+                    law_name: lname.clone(),
+                    article_label,
+                    status: "unmatched_law".into(),
+                    status_reason: "스토어에서 해당 법령을 찾지 못했습니다(폐지·약칭·표기 불일치 가능).".into(),
+                    article_excerpt: String::new(),
+                    article_findings: Vec::new(),
+                    omitted_related: Vec::new(),
+                });
+                continue;
+            };
+
+            let canonical_name = derived
+                .law_id_to_name
+                .get(&rid)
+                .cloned()
+                .unwrap_or_else(|| lname.clone());
+            let canonical_norm = normalize_law_name(&canonical_name);
+
+            let norms_arc = self.norms.get_law(&rid)?.unwrap_or_default();
+            let mut art_lines: Vec<String> = Vec::new();
+            for n in norms_arc.iter() {
+                if n.jo == *jo && n.jo_br == *jo_br && !n.text.is_empty() && !art_lines.contains(&n.text) {
+                    art_lines.push(n.text.clone());
+                }
+            }
+            let full_art_text = art_lines.join("\n");
+            let article_excerpt: String = full_art_text.chars().take(240).collect();
+
+            let exists_in_graph = self
+                .graph
+                .find_law_idx(&rid)
+                .map(|gidx| self.graph.law_arts(gidx).any(|a| a.jo == *jo && a.jo_br == *jo_br))
+                .unwrap_or(false);
+
+            // 해당 조문에 연결된 findings 수집
+            let mut article_findings: Vec<VerifyFinding> = Vec::new();
+            for f in &self.findings {
+                let fa_match = f.law_id == rid
+                    || normalize_law_name(&f.law_id) == canonical_norm;
+                let fb_match = f
+                    .peer_law_id
+                    .as_deref()
+                    .map(|p| p == rid || normalize_law_name(p) == canonical_norm)
+                    .unwrap_or(false);
+                if !fa_match && !fb_match {
+                    continue;
+                }
+                let art_matches = |art_str: &str| -> bool {
+                    if art_str.trim().is_empty() {
+                        return false;
+                    }
+                    parse_art_jo(art_str) == Some((*jo, *jo_br))
+                };
+                if (fa_match && art_matches(&f.art_a)) || (fb_match && art_matches(&f.art_b)) {
+                    let mut fc = f.clone();
+                    if fc.law_name.is_none() {
+                        fc.law_name = Some(canonical_name.clone());
+                    }
+                    article_findings.push(fc);
+                }
+            }
+
+            let (status, status_reason) = if full_art_text.is_empty() && !exists_in_graph {
+                defect_or_missing_count += 1;
+                (
+                    "missing_or_amended".to_string(),
+                    format!("현행 {} 에서 {} 원문을 찾지 못했습니다(개정·삭제 가능).", canonical_name, article_label),
+                )
+            } else if !article_findings.is_empty() {
+                defect_or_missing_count += 1;
+                (
+                    "defect_in_statute".to_string(),
+                    format!("{} {} 에 검증 결함 {}건이 등록되어 있습니다.", canonical_name, article_label, article_findings.len()),
+                )
+            } else {
+                valid_count += 1;
+                (
+                    "valid".to_string(),
+                    format!("현행 {} {} 존재 및 등록 결함 없음.", canonical_name, article_label),
+                )
+            };
+
+            // 누락 가능 연관 조문·단서·위임 법령 힌트 검사
+            let mut omitted_related: Vec<OmittedRelatedHint> = Vec::new();
+            if !full_art_text.is_empty() {
+                if full_art_text.contains("다만")
+                    && !full_case_text.contains("다만")
+                    && !full_case_text.contains("단서")
+                {
+                    let excerpt = full_art_text
+                        .find("다만")
+                        .map(|pos| full_art_text[pos..].chars().take(140).collect())
+                        .unwrap_or_default();
+                    omitted_related.push(OmittedRelatedHint {
+                        kind: "proviso".into(),
+                        label: format!("{} {} 단서", canonical_name, article_label),
+                        law_id: rid.clone(),
+                        reason: "조문에 '다만' 예외 단서가 있으나 판시사항·본문에 단서 언급이 없습니다.".into(),
+                        excerpt,
+                    });
+                }
+
+                // 인접 가지조문(제N조의2 등)
+                let next_br = if *jo_br == 0 { 2 } else { jo_br + 1 };
+                let adj_label = format!("제{}조의{}", jo, next_br);
+                if !seen_cite.contains(&(canonical_norm.clone(), *jo, next_br))
+                    && !full_case_text.contains(&adj_label)
+                {
+                    let adj_text: String = norms_arc
+                        .iter()
+                        .filter(|n| n.jo == *jo && n.jo_br == next_br && !n.text.is_empty())
+                        .map(|n| n.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !adj_text.is_empty() {
+                        omitted_related.push(OmittedRelatedHint {
+                            kind: "adjacent_article".into(),
+                            label: format!("{} {}", canonical_name, adj_label),
+                            law_id: rid.clone(),
+                            reason: format!("인접 가지조문({})이 존재하나 판례에서 인용되지 않았습니다.", adj_label),
+                            excerpt: adj_text.chars().take(140).collect(),
+                        });
+                    }
+                }
+
+                // 위임 하위법령(시행령·시행규칙)
+                let sub_candidates: &[(&str, &str)] = &[
+                    ("대통령령", "시행령"),
+                    ("시행규칙", "시행규칙"),
+                    ("부령", "시행규칙"),
+                ];
+                let mut added_sub: BTreeSet<&str> = BTreeSet::new();
+                for (kw, suffix) in sub_candidates {
+                    if full_art_text.contains(kw) && added_sub.insert(suffix) {
+                        let sub_name = format!("{} {}", canonical_name, suffix);
+                        let sub_norm = normalize_law_name(&sub_name);
+                        if let Some(sub_id) = derived.name_to_law_id.get(&sub_norm) {
+                            if !full_case_text.contains(&sub_name) {
+                                omitted_related.push(OmittedRelatedHint {
+                                    kind: "delegated_decree".into(),
+                                    label: sub_name.clone(),
+                                    law_id: sub_id.clone(),
+                                    reason: format!("조문이 '{}'에 위임하고 있으나 하위 {} 인용이 확인되지 않았습니다.", kw, suffix),
+                                    excerpt: String::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            omitted_hint_count += omitted_related.len();
+            statute_checks.push(StatuteCheckItem {
+                raw_citation: raw_citation.clone(),
+                resolved_law_id: rid,
+                law_name: canonical_name,
+                article_label,
+                status,
+                status_reason,
+                article_excerpt,
+                article_findings,
+                omitted_related,
+            });
+        }
+
+        // 타 판례 비교(동일 법령·조문 인용 판례)
+        let idx = self.case_citation_index()?;
+        let meta = self.case_meta()?;
+        let mut peer_shared: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (key, jo, display_label) in &audit_keys {
+            if let Some(cids) = idx.by_article.get(&(key.clone(), *jo)) {
+                for cid in cids {
+                    if cid == case_law_id {
+                        continue;
+                    }
+                    let entry = peer_shared.entry(cid.clone()).or_default();
+                    if !entry.contains(display_label) {
+                        entry.push(display_label.clone());
+                    }
+                }
+            }
+        }
+
+        let mut same_outcome_count = 0usize;
+        let mut divergent_outcome_count = 0usize;
+        let mut peer_items: Vec<PeerCaseComparisonItem> = Vec::with_capacity(peer_shared.len());
+        for (pid, shared) in peer_shared {
+            let (p_out, p_label) = idx
+                .outcomes
+                .get(&pid)
+                .copied()
+                .unwrap_or(("neutral", "기타/중립"));
+            let is_divergent =
+                this_outcome != "neutral" && p_out != "neutral" && this_outcome != p_out;
+            if is_divergent {
+                divergent_outcome_count += 1;
+            } else if this_outcome != "neutral" && p_out == this_outcome {
+                same_outcome_count += 1;
+            }
+            let pm = meta.get(&pid);
+            peer_items.push(PeerCaseComparisonItem {
+                law_id: pid.clone(),
+                case_no: pm.map(|x| x.case_no.clone()).unwrap_or_default(),
+                case_name: pm.map(|x| x.case_name.clone()).unwrap_or_default(),
+                court: pm.map(|x| x.court.clone()).unwrap_or_default(),
+                decided_on: pm.and_then(|x| normalize_date_str(&x.decided_on)),
+                outcome: p_out.to_string(),
+                outcome_label: p_label.to_string(),
+                is_divergent,
+                shared_citations: shared,
+                holding_excerpt: pm
+                    .map(|x| x.holding.chars().take(160).collect())
+                    .unwrap_or_default(),
+            });
+        }
+        peer_items.sort_by(|a, b| {
+            b.is_divergent
+                .cmp(&a.is_divergent)
+                .then_with(|| b.shared_citations.len().cmp(&a.shared_citations.len()))
+                .then_with(|| b.decided_on.cmp(&a.decided_on))
+                .then_with(|| a.law_id.cmp(&b.law_id))
+        });
+        peer_items.truncate(8);
+
+        let overall_verdict = if defect_or_missing_count > 0 || divergent_outcome_count > 0 {
+            "defect_or_divergence".to_string()
+        } else if omitted_hint_count > 0 {
+            "needs_attention".to_string()
+        } else {
+            "all_valid".to_string()
+        };
+
+        Ok(CaseStatutoryAudit {
+            overall_verdict,
+            this_case_outcome: this_outcome.to_string(),
+            this_case_outcome_label: this_outcome_label.to_string(),
+            summary_counts: CaseAuditSummaryCounts {
+                cited_articles: statute_checks.len(),
+                valid_count,
+                defect_or_missing_count,
+                omitted_hint_count,
+                divergent_peer_cases: divergent_outcome_count,
+            },
+            statute_checks,
+            peer_comparisons: PeerComparisons {
+                same_outcome_count,
+                divergent_outcome_count,
+                peers: peer_items,
+            },
+        })
     }
 
     /// 발견 상세 (#918): 충돌 쌍 양쪽의 조문 원문을 스토어에서 붙인다.
@@ -3982,14 +4953,22 @@ impl ServeState {
                 quote,
             });
         }
+        let mut finding_out = finding.clone();
+        if finding_out.law_name.is_none() {
+            if let Ok(derived) = self.law_derived() {
+                if let Some(lid) = places.first().map(|p| p.resolved_law_id.as_str()).filter(|s| !s.is_empty()) {
+                    finding_out.law_name = derived.law_id_to_name.get(lid).cloned();
+                }
+            }
+        }
         Ok(FindingDetail {
             grade_label: grade_label(&finding.grade).to_string(),
-            finding: finding.clone(),
+            finding: finding_out,
             places,
         })
     }
 
-    /// 발견 레코드의 법령 표기(ID·약칭·법령명)를 스토어 법령 ID로 해석한다.
+    /// 발견 레코드의 법령 표기(ID·약칭·정규화 법령명)를 스토어 법령 ID로 해석한다.
     fn resolve_finding_law_id(&self, raw: &str) -> Result<Option<String>, String> {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -3999,9 +4978,16 @@ impl ServeState {
         if self.graph.find_law_idx(&resolved).is_some() {
             return Ok(Some(resolved));
         }
+        let derived = self.law_derived()?;
+        let norm = normalize_law_name(raw);
+        if !norm.is_empty() {
+            if let Some(id) = derived.name_to_law_id.get(&norm) {
+                return Ok(Some(id.clone()));
+            }
+        }
         for idx in 0..self.graph.laws_len() {
             if let Some(node) = self.graph.law(idx) {
-                if node.name == raw {
+                if node.name == raw || normalize_law_name(node.name) == norm {
                     return Ok(Some(node.law_id.to_string()));
                 }
             }
@@ -4166,6 +5152,8 @@ fn law_version_from_node(
         promulgated: prom,
         valid: format!("[{eff},)"),
         effective: eff,
+        defect_count: 0,
+        grade_counts: BTreeMap::new(),
     }
 }
 
@@ -4243,12 +5231,120 @@ fn build_law_search_index_in(
     index
 }
 
-/// 법령 파생 상태(매니페스트 맵 + 검색 색인)를 만든다(로드맵 S3: 기동 경로에서 빠졌다).
+/// 판례 결론의 결정적 분류기(`positive` / `negative` / `neutral`).
+pub fn classify_case_outcome(
+    holding: &str,
+    sections: &[CaseSection],
+    judgment_type: &str,
+) -> (&'static str, &'static str) {
+    const POS: &[&str] = &["인용", "파기", "취소", "무죄", "위헌", "(적극)"];
+    const NEG: &[&str] = &["기각", "상고기각", "합헌", "유죄", "각하", "(소극)"];
+    let check_text = |text: &str| -> Option<(&'static str, &'static str)> {
+        if POS.iter().any(|k| text.contains(k)) {
+            return Some(("positive", "인용/파기/적극"));
+        }
+        if NEG.iter().any(|k| text.contains(k)) {
+            return Some(("negative", "기각/유죄/소극"));
+        }
+        None
+    };
+    for sec in sections {
+        if sec.title == "주문" {
+            if let Some(res) = check_text(&sec.text) {
+                return res;
+            }
+        }
+    }
+    if let Some(res) = check_text(holding) {
+        return res;
+    }
+    for sec in sections {
+        if let Some(res) = check_text(&sec.text) {
+            return res;
+        }
+    }
+    if let Some(res) = check_text(judgment_type) {
+        return res;
+    }
+    ("neutral", "기타/중립")
+}
+
+/// 텍스트(`cited_statutes`, `holding`, `sections`)에서 `(법령명, 조, 조의가지, 원문표기)` 목록을 추출한다.
+pub fn extract_statute_citations(text: &str) -> Vec<(String, u32, u16, String)> {
+    let mut out = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        if chars[i].1 == '제' && i + 1 < n && chars[i + 1].1.is_ascii_digit() {
+            let jo_start_byte = chars[i].0;
+            let mut j = i + 1;
+            while j < n && chars[j].1.is_ascii_digit() {
+                j += 1;
+            }
+            if j < n && chars[j].1 == '조' {
+                let jo_digits = &text[chars[i + 1].0..chars[j].0];
+                if let Ok(jo) = jo_digits.parse::<u32>() {
+                    if jo > 0 && jo < 10_000 {
+                        let mut end_idx = j + 1;
+                        let mut jo_br = 0u16;
+                        if end_idx < n && chars[end_idx].1 == '의' {
+                            let mut k = end_idx + 1;
+                            while k < n && chars[k].1.is_ascii_digit() {
+                                k += 1;
+                            }
+                            if k > end_idx + 1 {
+                                let br_str = &text[chars[end_idx + 1].0..if k < n { chars[k].0 } else { text.len() }];
+                                jo_br = br_str.parse::<u16>().unwrap_or(0);
+                                end_idx = k;
+                            }
+                        }
+                        let art_end_byte = if end_idx < n { chars[end_idx].0 } else { text.len() };
+                        // 앞쪽에서 법령명 추출(구분자 `,`, `/`, `;`, `\n`, `(`, `[`, `·` 까지 역탐색)
+                        let prefix = text[..jo_start_byte].trim_end();
+                        let law_raw = if let Some(stripped) = prefix.strip_suffix('」') {
+                            stripped
+                                .rsplit_once('「')
+                                .map(|(_, inside)| inside.trim())
+                                .unwrap_or("")
+                        } else {
+                            let sep_pos = prefix
+                                .rfind(|c: char| matches!(c, ',' | '/' | ';' | '\n' | '\r' | '(' | '[' | ':' | '.'))
+                                .map(|p| p + 1)
+                                .unwrap_or(0);
+                            let seg = prefix[sep_pos..].trim();
+                            // 앞쪽 조사/단어 정리: 가장 마지막 법령명 후보(최대 32자)
+                            if seg.chars().count() > 32 {
+                                seg.rsplit_once(' ').map(|(_, tail)| tail.trim()).unwrap_or(seg)
+                            } else {
+                                seg
+                            }
+                        };
+                        let law_clean = law_raw
+                            .trim_matches(|c: char| matches!(c, '「' | '」' | '『' | '』' | '"' | '\'' | ' '))
+                            .trim();
+                        if !law_clean.is_empty() && law_clean.chars().count() >= 2 {
+                            let raw_citation = format!("{} {}", law_clean, &text[jo_start_byte..art_end_byte]);
+                            out.push((law_clean.to_string(), jo, jo_br, raw_citation));
+                        }
+                        i = end_idx;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 법령 파생 상태(매니페스트 맵 + 검색 색인 + 법령명 맵 + 결함 집계)를 만든다(로드맵 S3: 기동 경로에서 빠졌다).
 fn build_law_derived(
     store_dir: &Path,
     manifest: &StoreManifest,
     graph: &GraphStore,
     abrv_to_law_id: &BTreeMap<String, String>,
+    findings: &[VerifyFinding],
 ) -> Result<LawDerived, String> {
     let manifest_path = store_dir.join(&manifest.laws_manifest_file);
     // `load_jsonl_vec` 는 없는 파일을 빈 벡터로 돌려준다. 지연 적재에서는 기동 뒤 파일이
@@ -4267,18 +5363,89 @@ fn build_law_derived(
             manifest_by_id.insert(r.law_id.clone(), r);
         }
     }
-    let law_search_index = build_law_search_index_in(
+    let mut law_search_index = build_law_search_index_in(
         manifest,
         graph,
         &manifest_by_id,
         &bare_to_law_id,
         abrv_to_law_id,
     );
+
+    let mut name_to_law_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut law_id_to_name: BTreeMap<String, String> = BTreeMap::new();
+    for entry in &law_search_index {
+        let lid = &entry.version.law_id;
+        let name = &entry.version.name;
+        law_id_to_name.entry(lid.clone()).or_insert_with(|| name.clone());
+        let norm = normalize_law_name(name);
+        if !norm.is_empty() {
+            name_to_law_id.entry(norm).or_insert_with(|| lid.clone());
+        }
+    }
+    for gi in 0..graph.laws_len() {
+        if let Some(node) = graph.law(gi) {
+            law_id_to_name
+                .entry(node.law_id.to_string())
+                .or_insert_with(|| node.name.to_string());
+            let norm = normalize_law_name(node.name);
+            if !norm.is_empty() {
+                name_to_law_id
+                    .entry(norm)
+                    .or_insert_with(|| node.law_id.to_string());
+            }
+        }
+    }
+
+    let resolve_for_defect = |raw: &str| -> Option<String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let direct = resolve_plane1_law_id_in(graph, &bare_to_law_id, abrv_to_law_id, raw);
+        if graph.find_law_idx(&direct).is_some() {
+            return Some(direct);
+        }
+        let norm = normalize_law_name(raw);
+        name_to_law_id.get(&norm).cloned()
+    };
+
+    let mut law_defect_counts: BTreeMap<String, (usize, BTreeMap<String, usize>)> = BTreeMap::new();
+    for f in findings {
+        let mut targets: Vec<String> = Vec::with_capacity(2);
+        if let Some(a) = resolve_for_defect(&f.law_id) {
+            targets.push(a);
+        }
+        if let Some(peer) = f.peer_law_id.as_deref() {
+            if let Some(b) = resolve_for_defect(peer) {
+                if !targets.contains(&b) {
+                    targets.push(b);
+                }
+            }
+        }
+        for tid in targets {
+            let entry = law_defect_counts
+                .entry(tid)
+                .or_insert_with(|| (0, BTreeMap::new()));
+            entry.0 += 1;
+            *entry.1.entry(f.grade.clone()).or_insert(0) += 1;
+        }
+    }
+
+    for entry in &mut law_search_index {
+        if let Some((cnt, grades)) = law_defect_counts.get(&entry.version.law_id) {
+            entry.version.defect_count = *cnt;
+            entry.version.grade_counts = grades.clone();
+        }
+    }
+
     let law_trigrams = LawSearchTrigramIndex::build(&law_search_index);
     let law_kinds = LawKindIndex::build(&law_search_index);
     Ok(LawDerived {
         manifest_by_id,
         bare_to_law_id,
+        name_to_law_id,
+        law_id_to_name,
+        law_defect_counts,
         law_search_index,
         law_trigrams,
         law_kinds,
@@ -5270,12 +6437,27 @@ fn handle_request_inner(
             None => 100,
         };
 
-        let resolved_filter = match law_filter.as_deref().map(|f| state.resolve_plane1_law_id(f)) {
-            Some(Ok(v)) => Some(v),
-            Some(Err(e)) => return HttpResponse::err(500, "law_derived_error", e),
-            None => None,
+        let derived = match state.law_derived() {
+            Ok(d) => d,
+            Err(e) => return HttpResponse::err(500, "law_derived_error", e),
         };
-        let out: Vec<&VerifyFinding> = state
+        let (target_id, target_norm) = match law_filter.as_deref() {
+            Some(lf) => {
+                let resolved = match state.resolve_finding_law_id(lf) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err(500, "law_derived_error", e),
+                };
+                let t_norm = resolved
+                    .as_deref()
+                    .and_then(|id| derived.law_id_to_name.get(id))
+                    .map(|n| normalize_law_name(n))
+                    .unwrap_or_else(|| normalize_law_name(lf));
+                (resolved, Some(t_norm))
+            }
+            None => (None, None),
+        };
+        let lf_norm = law_filter.as_deref().map(normalize_law_name);
+        let out: Vec<VerifyFinding> = state
             .findings
             .iter()
             .filter(|f| {
@@ -5291,13 +6473,26 @@ fn handle_request_inner(
                     }
                 }
                 if let Some(lf) = law_filter.as_deref() {
-                    let rf = resolved_filter.as_deref().unwrap_or(lf);
-                    let match_a = f.law_id == lf || f.law_id == rf;
-                    let match_b = f
-                        .peer_law_id
-                        .as_deref()
-                        .map(|p| p == lf || p == rf)
-                        .unwrap_or(false);
+                    let tid = target_id.as_deref();
+                    let tnorm = target_norm.as_deref().unwrap_or("");
+                    let lnorm = lf_norm.as_deref().unwrap_or("");
+                    let matches_side = |side: &str| -> bool {
+                        if side == lf || tid == Some(side) {
+                            return true;
+                        }
+                        let sn = normalize_law_name(side);
+                        if !sn.is_empty() && (sn == tnorm || sn == lnorm) {
+                            return true;
+                        }
+                        if let Some(t) = tid {
+                            if derived.name_to_law_id.get(&sn).map(String::as_str) == Some(t) {
+                                return true;
+                            }
+                        }
+                        false
+                    };
+                    let match_a = matches_side(&f.law_id);
+                    let match_b = f.peer_law_id.as_deref().map(matches_side).unwrap_or(false);
                     if !match_a && !match_b {
                         return false;
                     }
@@ -5305,6 +6500,25 @@ fn handle_request_inner(
                 true
             })
             .take(limit)
+            .map(|f| {
+                let mut fc = f.clone();
+                if fc.law_name.is_none() {
+                    let resolved_name = derived
+                        .law_id_to_name
+                        .get(&fc.law_id)
+                        .cloned()
+                        .or_else(|| {
+                            let sn = normalize_law_name(&fc.law_id);
+                            derived
+                                .name_to_law_id
+                                .get(&sn)
+                                .and_then(|id| derived.law_id_to_name.get(id))
+                                .cloned()
+                        });
+                    fc.law_name = resolved_name;
+                }
+                fc
+            })
             .collect();
         return HttpResponse::json(200, &out);
     }
@@ -5446,6 +6660,17 @@ fn handle_request_inner(
                 };
                 return HttpResponse::json(200, &hops);
             }
+            [_, "graph"] => {
+                let defective_only = matches!(
+                    query.get("defective_only").map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+                    Some("true" | "1" | "yes")
+                );
+                return match state.law_graph(&law_id, defective_only) {
+                    Ok(Some(g)) => HttpResponse::json(200, &g),
+                    Ok(None) => HttpResponse::err(404, "not_found", "Plane 1 저장소에 해당 법령 없음"),
+                    Err(e) => HttpResponse::err(500, "law_graph_error", e),
+                };
+            }
             _ => {}
         }
     }
@@ -5483,12 +6708,27 @@ fn handle_request_inner(
     if norm_path == "/v1/laws" {
         let q = query.get("q").map(|s| s.as_str()).unwrap_or("");
         let kind_f = query.get("kind").map(|s| s.as_str()).unwrap_or("");
+        let defective_only = matches!(
+            query.get("defective_only").map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("true" | "1" | "yes")
+        );
+        let grade_filter = match query.get("grade").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(g @ ("A" | "B" | "C" | "M")) => Some(g),
+            Some(other) => {
+                return HttpResponse::err(
+                    400,
+                    "invalid_grade",
+                    format!("grade는 A|B|C|M 중 하나여야 합니다: {other}"),
+                )
+            }
+            None => None,
+        };
         let limit = query
             .get("limit")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(50)
             .clamp(1, 200);
-        let out = match state.search_laws(q, kind_f, limit) {
+        let out = match state.search_laws_filtered(q, kind_f, defective_only, grade_filter, limit) {
             Ok(v) => v,
             Err(e) => return HttpResponse::err(500, "law_derived_error", e),
         };
@@ -6524,6 +7764,8 @@ mod tests {
                     promulgated: Some("2024-05-01".into()),
                     effective: "2024-06-01".into(),
                     valid: "[2024-06-01,2026-01-01)".into(),
+                    defect_count: 0,
+                    grade_counts: BTreeMap::new(),
                 },
                 LawVersion {
                     mst: "law:2001".into(),
@@ -6534,6 +7776,8 @@ mod tests {
                     promulgated: Some("2025-12-01".into()),
                     effective: "2026-01-01".into(),
                     valid: "[2026-01-01,)".into(),
+                    defect_count: 0,
+                    grade_counts: BTreeMap::new(),
                 },
             ],
             articles: vec![
@@ -6608,6 +7852,8 @@ mod tests {
                             promulgated: Some("2025-12-01".into()),
                             effective: "2026-01-01".into(),
                             valid: "[2026-01-01,)".into(),
+                            defect_count: 0,
+                            grade_counts: BTreeMap::new(),
                         }],
                         articles: vec![ArticleItem {
                             mst: "law:2001".into(),
@@ -6930,6 +8176,8 @@ mod tests {
             promulgated: None,
             effective: "2026-01-01".into(),
             valid: "[2026-01-01,)".into(),
+            defect_count: 0,
+            grade_counts: BTreeMap::new(),
         };
         LawSearchEntry {
             name_lc: version.name.to_ascii_lowercase(),
@@ -12879,6 +14127,7 @@ done
             art_a: "제28조 제1항".into(),
             art_b: art_b.into(),
             merged_count: 1,
+            law_name: None,
         };
         let out = dedup_findings(vec![
             mk(46, "KLawC.Checks.C0000.c45_witness", "제28조 제2항"),
@@ -12906,6 +14155,7 @@ done
             art_a: "제1조".into(),
             art_b: "제2조".into(),
             merged_count,
+            law_name: None,
         };
         // 0은 단독이어도 1로 정규화되고, 0+0 합침도 2로 센다.
         let out = dedup_findings(vec![mk(1, 0, "2026-12-14")]);
@@ -12921,5 +14171,216 @@ done
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].snap_date, "2026-12-14");
         assert_eq!(out[1].snap_date, "2026-12-15");
+    }
+
+    #[test]
+    fn normalize_date_str_converts_dangi_years_to_gregorian() {
+        assert_eq!(normalize_date_str("42931228").as_deref(), Some("1960-12-28"));
+        assert_eq!(normalize_date_str("4293-12-28").as_deref(), Some("1960-12-28"));
+        assert_eq!(normalize_date_str("20260315").as_deref(), Some("2026-03-15"));
+        assert_eq!(normalize_date_str("2026-03-15").as_deref(), Some("2026-03-15"));
+    }
+
+    #[test]
+    fn findings_law_name_resolution_defective_laws_and_law_graph_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_defect_graph_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (store_dir, _snap) = build_fixture_store_and_plane2(&dir);
+        // 보조 파일 structural_findings.jsonl 및 citation_edges.jsonl 추가
+        let structural_line = serde_json::json!({
+            "law_a": "안전기본법",
+            "law_b": "안전기본법 시행령",
+            "conflict_kind": "conflict",
+            "grade": "A",
+            "lean_theorem": "KLawC.Test.t1",
+            "summary": "시행령 위임 범위 충돌",
+            "art_a": "제2조",
+            "art_b": "제1조"
+        });
+        fs::write(
+            store_dir.join("structural_findings.jsonl"),
+            format!("{structural_line}\n"),
+        )
+        .unwrap();
+        let edge_line = serde_json::json!({
+            "src_law_id": "law:001",
+            "dst_law_id": "ordin:003",
+            "art_ref": "제2조",
+            "count": 2,
+            "has_dangling": true
+        });
+        fs::write(
+            store_dir.join("citation_edges.jsonl"),
+            format!("{edge_line}\n"),
+        )
+        .unwrap();
+
+        let state = ServeState::load(&store_dir, None, None).unwrap();
+
+        // 1) 숫자/ID law_id 와 한글 법령명 양쪽으로 /v1/findings 조회 가능 + law_name 채워짐
+        let resp_by_id = handle_request(&state, "GET", "/v1/findings?law_id=law:001");
+        assert_eq!(resp_by_id.status, 200);
+        let items_by_id: Vec<VerifyFinding> = serde_json::from_slice(&resp_by_id.body).unwrap();
+        assert!(!items_by_id.is_empty());
+        assert!(items_by_id.iter().any(|f| f.summary == "시행령 위임 범위 충돌"));
+        assert!(items_by_id.iter().all(|f| f.law_name.is_some()));
+
+        let resp_by_name = handle_request(
+            &state,
+            "GET",
+            "/v1/findings?law_id=%EC%95%88%EC%A0%84%EA%B8%B0%EB%B3%B8%EB%B2%95",
+        );
+        assert_eq!(resp_by_name.status, 200);
+        let items_by_name: Vec<VerifyFinding> = serde_json::from_slice(&resp_by_name.body).unwrap();
+        assert_eq!(items_by_id.len(), items_by_name.len());
+
+        // 2) /v1/laws?defective_only=true&grade=A 필터 및 defect_count 반환
+        let resp_laws = handle_request(&state, "GET", "/v1/laws?defective_only=true&grade=A");
+        assert_eq!(resp_laws.status, 200);
+        let defective_laws: Vec<LawVersion> = serde_json::from_slice(&resp_laws.body).unwrap();
+        assert!(!defective_laws.is_empty());
+        assert!(defective_laws.iter().all(|l| l.defect_count > 0));
+        assert!(defective_laws
+            .iter()
+            .any(|l| l.law_id == "law:001" && l.grade_counts.get("A").copied().unwrap_or(0) >= 1));
+
+        // 3) /v1/laws/law:001/graph?defective_only=true
+        let resp_graph = handle_request(&state, "GET", "/v1/laws/law:001/graph?defective_only=true");
+        assert_eq!(resp_graph.status, 200);
+        let graph_resp: LawGraphResponse = serde_json::from_slice(&resp_graph.body).unwrap();
+        assert_eq!(graph_resp.center.law_id, "law:001");
+        assert!(graph_resp.total_neighbors >= 1);
+        assert!(graph_resp.defective_neighbors >= 1);
+        assert!(graph_resp.edges.iter().any(|e| e.has_defect));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_dangi_sort_and_statutory_audit_with_divergent_peer() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_case_audit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let build_out = dir.join("build_out");
+        let store_dir = dir.join("store");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+
+        let laws_lines = [
+            json!({"law_id":"000001","bare_id":"000001","mst":"100","kind":"법률","promulgated":"20260101","effective":"20260101","ordin_shard":null,"superseded":false,"sha256":"a"}),
+            json!({"law_id":"000002","bare_id":"000002","mst":"101","kind":"대통령령","promulgated":"20260101","effective":"20260101","ordin_shard":null,"superseded":false,"sha256":"b"}),
+            json!({"law_id":"prec:001","bare_id":"prec:001","mst":"201","kind":"판례","promulgated":"20260301","effective":"20260301","ordin_shard":null,"superseded":false,"sha256":"c"}),
+            json!({"law_id":"prec:002","bare_id":"prec:002","mst":"202","kind":"판례","promulgated":"19601228","effective":"19601228","ordin_shard":null,"superseded":false,"sha256":"d"}),
+        ];
+        fs::write(
+            build_out.join("laws_manifest.jsonl"),
+            laws_lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let refs_lines = [
+            json!({"src":"000002","src_name":"테스트법 시행령","src_art":1000,"dst":"000001","dst_name":"테스트법","dst_art":5000}),
+            json!({"src":"prec:001","src_name":"판례 2026다1001","src_art":100000,"dst":"000001","dst_name":"테스트법","dst_art":5000}),
+            json!({"src":"prec:002","src_name":"판례 4293민상10","src_art":100000,"dst":"000001","dst_name":"테스트법","dst_art":5000}),
+        ];
+        fs::write(
+            build_out.join("refs.jsonl"),
+            refs_lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "law": "000001", "law_name": "테스트법", "art": 5000, "para": 1, "item": 0,
+                    "sent": 0, "idx": 0, "mod": "OBL", "subj": "사업자", "act": "신고",
+                    "text": "사업자는 신고하여야 한다. 다만 대통령령으로 정하는 경우는 예외로 한다."
+                }),
+                json!({
+                    "law": "000001", "law_name": "테스트법", "art": 5002, "para": 1, "item": 0,
+                    "sent": 0, "idx": 1, "mod": "OBL", "subj": "사업자", "act": "특례",
+                    "text": "제5조의 특례에 관한 규정"
+                })
+            ),
+        )
+        .unwrap();
+        fs::write(build_out.join("conflicts.jsonl"), "").unwrap();
+
+        ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+
+        // 판례 메타데이터 파일 기록 및 state.manifest.cases_file 연결
+        let cases_lines = [
+            json!({
+                "law_id": "prec:001",
+                "case_no": "2026다1001",
+                "case_name": "손해배상",
+                "court": "대법원",
+                "decided_on": "20260301",
+                "judgment_type": "판결",
+                "case_type": "민사",
+                "holding": "원심판결을 파기하고 환송한다(적극).",
+                "cited_statutes": "테스트법 제5조",
+                "cited_cases": ""
+            }),
+            json!({
+                "law_id": "prec:002",
+                "case_no": "4293민상10",
+                "case_name": "손해배상",
+                "court": "대법원",
+                "decided_on": "42931228",
+                "judgment_type": "판결",
+                "case_type": "민사",
+                "holding": "상고를 기각한다(소극).",
+                "cited_statutes": "테스트법 제5조",
+                "cited_cases": ""
+            }),
+        ];
+        fs::write(
+            store_dir.join("cases.v1.jsonl"),
+            cases_lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let mut state = ServeState::load(&store_dir, None, None).unwrap();
+        state.manifest.cases_file = Some("cases.v1.jsonl".into());
+
+        // 1) 단기 42931228 -> 1960-12-28 변환으로 2026 판례가 최상단에 정렬됨
+        let list = state.search_cases("", 10, 0).unwrap();
+        assert_eq!(list.items.len(), 2);
+        assert_eq!(list.items[0].law_id, "prec:001");
+        assert_eq!(list.items[0].decided_on.as_deref(), Some("2026-03-01"));
+        assert_eq!(list.items[1].law_id, "prec:002");
+        assert_eq!(list.items[1].decided_on.as_deref(), Some("1960-12-28"));
+
+        // 2) case_detail statutory_audit: 단서/가지조문/시행령 힌트 + 상반 판례 비교
+        let detail = state.case_detail("prec:001").unwrap().unwrap();
+        let audit = &detail.statutory_audit;
+        assert_eq!(audit.this_case_outcome, "positive");
+        assert_eq!(audit.overall_verdict, "defect_or_divergence");
+        assert_eq!(audit.statute_checks.len(), 1);
+        assert_eq!(audit.statute_checks[0].status, "valid");
+        assert!(audit.statute_checks[0].omitted_related.iter().any(|h| h.kind == "proviso"));
+        assert!(audit.statute_checks[0].omitted_related.iter().any(|h| h.kind == "adjacent_article"));
+        assert!(audit.statute_checks[0].omitted_related.iter().any(|h| h.kind == "delegated_decree"));
+        assert_eq!(audit.peer_comparisons.divergent_outcome_count, 1);
+        assert_eq!(audit.peer_comparisons.peers.len(), 1);
+        assert!(audit.peer_comparisons.peers[0].is_divergent);
+        assert_eq!(audit.peer_comparisons.peers[0].law_id, "prec:002");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
