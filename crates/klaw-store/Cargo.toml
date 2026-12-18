@@ -1,0 +1,13 @@
+[package]
+name = "klaw-store"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Klaw Plane 1 canonical store: 13-axis key, 12B provenance, Unit IR packfile, 2-res CSR/CSC graph, atomic manifest (#388)"
+
+[dependencies]
+flate2 = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+memmap2 = "=0.9.12"

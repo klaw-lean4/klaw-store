@@ -1,0 +1,17 @@
+[package]
+name = "klaw-bench"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Klaw Part 1 (M0) 4-way A/B storage, CSR graph, 2-mode dedup, and 0-FN provenance benchmark (#388)"
+
+[[bin]]
+name = "klaw-bench"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1.0"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"

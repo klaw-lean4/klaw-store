@@ -1,0 +1,10 @@
+name: Epic
+description: Multi-PR milestone or feature group
+labels: ["epic"]
+body:
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope & Sub-tasks
+    validations:
+      required: true

@@ -1,0 +1,41 @@
+name: Deploy klaw-serve
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build klaw-serve release
+        run: cargo build --locked --release -p klaw-serve
+      - name: Stage deploy artifact
+        run: |
+          mkdir -p deploy-artifact/db
+          cp target/release/klaw-serve deploy-artifact/klaw-serve
+          cp db/openapi.yaml deploy-artifact/db/openapi.yaml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: klaw-serve-release
+          path: deploy-artifact
+
+  deploy:
+    needs: build
+    environment: production
+    runs-on: [self-hosted, klaw-deploy]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: klaw-serve-release
+          path: deploy-artifact
+      - name: Deploy serve binary
+        run: |
+          chmod +x deploy-artifact/klaw-serve
+          sudo -n /opt/klaw/sbin/klaw-deploy serve "$PWD/deploy-artifact" "$GITHUB_SHA"

@@ -1,0 +1,11 @@
+name: Spec / RFC
+description: Propose a schema, interface, or design change
+labels: ["rfc"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Interface contract, invariants, and migration impact
+    validations:
+      required: true

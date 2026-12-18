@@ -1,0 +1,72 @@
+{
+  "settings": {
+    "index": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0,
+      "refresh_interval": "30s"
+    },
+    "analysis": {
+      "char_filter": {
+        "dot_fold": {
+          "type": "mapping",
+          "mappings": ["·=>", "ㆍ=>", "‧=>", "・=>"]
+        }
+      },
+      "tokenizer": {
+        "ko_tok": {
+          "type": "nori_tokenizer",
+          "decompound_mode": "mixed",
+          "user_dictionary": "klaw/userdict_ko.txt"
+        }
+      },
+      "filter": {
+        "ko_pos": {
+          "type": "nori_part_of_speech"
+        }
+      },
+      "analyzer": {
+        "ko": {
+          "type": "custom",
+          "char_filter": ["dot_fold"],
+          "tokenizer": "ko_tok",
+          "filter": ["ko_pos", "nori_readingform", "lowercase"]
+        },
+        "ko_name": {
+          "type": "custom",
+          "char_filter": ["dot_fold"],
+          "tokenizer": "keyword",
+          "filter": ["lowercase"]
+        }
+      }
+    }
+  },
+  "mappings": {
+    "dynamic": "strict",
+    "properties": {
+      "mst":         { "type": "keyword", "ignore_above": 512 },
+      "law_id":      { "type": "keyword", "ignore_above": 512 },
+      "kind":        { "type": "keyword", "ignore_above": 512 },
+      "level":       { "type": "keyword", "ignore_above": 512 },
+      "law_name": {
+        "type": "text",
+        "analyzer": "ko",
+        "fields": {
+          "exact": { "type": "text", "analyzer": "ko_name" }
+        }
+      },
+      "part":        { "type": "keyword", "ignore_above": 512 },
+      "jo":          { "type": "integer" },
+      "jo_br":       { "type": "integer" },
+      "ord":         { "type": "integer" },
+      "jo_label":    { "type": "keyword", "ignore_above": 512 },
+      "paras":       { "type": "integer" },
+      "items":       { "type": "keyword", "ignore_above": 512 },
+      "promulgated": { "type": "date", "format": "yyyy-MM-dd" },
+      "effective":   { "type": "date", "format": "yyyy-MM-dd" },
+      "valid":       { "type": "date_range", "format": "yyyy-MM-dd" },
+      "title":       { "type": "text", "analyzer": "ko" },
+      "text":        { "type": "text", "analyzer": "ko", "index_options": "offsets" },
+      "sync_seq":    { "type": "long", "index": false }
+    }
+  }
+}

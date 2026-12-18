@@ -1,0 +1,10 @@
+name: Idea
+description: Suggest an improvement or exploration topic
+labels: ["idea"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Idea Description
+    validations:
+      required: true

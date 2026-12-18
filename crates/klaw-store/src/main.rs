@@ -1,0 +1,336 @@
+//! `klaw-store` CLI (`#388` Part 2):
+//! - `klaw-store verify [--store] <STORE_DIR>`
+//! - `klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND]`
+
+use klaw_store::ingest::{ingest_build_dir_with_options, merge_sub_stores};
+use klaw_store::manifest::verify_store;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn usage() {
+    eprintln!(
+        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]"
+    );
+}
+
+/// `--abrv` 카탈로그를 스토어의 `_ls_abrv.jsonl`로 원자적으로 복사한다. 실패를 버리면
+/// 옛 파일 기준으로 지문이 맞아 적재·병합을 건너뛰므로, 실패는 오류로 드러낸다.
+/// 같은 파일이면 먼저 절삭하지 않도록 거부하고, 임시 파일에 복사한 뒤 rename으로 교체한다.
+fn copy_abrv_catalog(src: &str, store_dir: &str) -> Result<(), String> {
+    use std::io::Write;
+    let store = Path::new(store_dir);
+    let src_path = Path::new(src);
+    let md = std::fs::metadata(src_path)
+        .map_err(|e| format!("--abrv 원본을 열 수 없음: {src}: {e}"))?;
+    if !md.is_file() {
+        return Err(format!("--abrv 원본이 파일이 아니다: {src}"));
+    }
+    std::fs::create_dir_all(store).map_err(|e| format!("스토어 디렉터리 생성 실패: {e}"))?;
+    let dst = store.join("_ls_abrv.jsonl");
+    if let (Ok(src_canon), Ok(dst_canon)) =
+        (std::fs::canonicalize(src_path), std::fs::canonicalize(&dst))
+    {
+        if src_canon == dst_canon {
+            return Err("--abrv 원본과 대상이 같은 파일이다".into());
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp_opt: Option<(PathBuf, std::fs::File)> = None;
+    for attempt in 0..100u32 {
+        let tmp = store.join(format!(
+            "._ls_abrv.jsonl.{}.{}.{}.tmp",
+            std::process::id(),
+            nanos,
+            attempt
+        ));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => {
+                tmp_opt = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("--abrv 임시 파일 생성 실패: {e}")),
+        }
+    }
+    let Some((tmp_path, mut tmp_f)) = tmp_opt else {
+        return Err("--abrv 임시 파일 이름을 만들지 못했다".into());
+    };
+    let copied = (|| -> std::io::Result<()> {
+        let mut src_f = std::fs::File::open(src_path)?;
+        std::io::copy(&mut src_f, &mut tmp_f)?;
+        tmp_f.flush()?;
+        tmp_f.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_f);
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("--abrv 복사 실패: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &dst) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("--abrv 교체 실패: {e}"));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("verify") => {
+            let store_opt = if args.len() == 2 && !args[1].starts_with('-') {
+                Some(args[1].as_str())
+            } else if args.len() == 3 && args[1] == "--store" {
+                Some(args[2].as_str())
+            } else {
+                None
+            };
+            let Some(sdir) = store_opt else {
+                usage();
+                return ExitCode::from(2);
+            };
+            match verify_store(Path::new(sdir)) {
+                Ok((m, _)) => {
+                    println!(
+                        "klaw-store verify OK (v{}, snap={}, laws={}, arts={}, edges={}, ext={}, units_uniq={}, norms={}, conflicts={}, cases={})",
+                        m.version,
+                        m.snap_date,
+                        m.laws_count,
+                        m.arts_count,
+                        m.edges_count,
+                        m.ext_sentinels_count,
+                        m.unique_units_count,
+                        m.norms_count,
+                        m.conflicts_count,
+                        m.cases_count
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("klaw-store verify FAIL: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("ingest") => {
+            let mut build_out: Option<String> = None;
+            let mut store_dir: Option<String> = None;
+            let mut snap_date: Option<String> = None;
+            let mut kind: Option<String> = None;
+            let mut abrv_file: Option<String> = None;
+            let mut case_meta_dir: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--build-out" if i + 1 < args.len() => {
+                        build_out = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--store" if i + 1 < args.len() => {
+                        store_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--snap-date" if i + 1 < args.len() => {
+                        snap_date = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--kind" if i + 1 < args.len() => {
+                        kind = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--abrv" if i + 1 < args.len() => {
+                        abrv_file = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--case-meta-dir" if i + 1 < args.len() => {
+                        case_meta_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("알 수 없는 인자: {other}");
+                        usage();
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(bout), Some(sdir)) = (build_out, store_dir) else {
+                usage();
+                return ExitCode::from(2);
+            };
+            if let Some(af) = &abrv_file {
+                if let Err(e) = copy_abrv_catalog(af, &sdir) {
+                    eprintln!("klaw-store: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+            match ingest_build_dir_with_options(
+                Path::new(&bout),
+                Path::new(&sdir),
+                snap_date.as_deref(),
+                kind.as_deref(),
+                case_meta_dir.as_deref().map(Path::new),
+            ) {
+                Ok(m) => {
+                    println!(
+                        "klaw-store ingest OK (v{}, laws={}, arts={}, edges={}, units={}/{}, norms={}, conflicts={}, cases={})",
+                        m.version,
+                        m.laws_count,
+                        m.arts_count,
+                        m.edges_count,
+                        m.unique_units_count,
+                        m.total_units_count,
+                        m.norms_count,
+                        m.conflicts_count,
+                        m.cases_count
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("klaw-store ingest FAIL: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("merge") => {
+            let mut sub_stores_csv: Option<String> = None;
+            let mut store_dir: Option<String> = None;
+            let mut snap_date: Option<String> = None;
+            let mut abrv_file: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--sub-stores" if i + 1 < args.len() => {
+                        sub_stores_csv = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--store" if i + 1 < args.len() => {
+                        store_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--snap-date" if i + 1 < args.len() => {
+                        snap_date = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--abrv" if i + 1 < args.len() => {
+                        abrv_file = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("알 수 없는 인자: {other}");
+                        usage();
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(subs_raw), Some(sdir)) = (sub_stores_csv, store_dir) else {
+                usage();
+                return ExitCode::from(2);
+            };
+            if let Some(af) = &abrv_file {
+                if let Err(e) = copy_abrv_catalog(af, &sdir) {
+                    eprintln!("klaw-store: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+            let subs: Vec<PathBuf> = subs_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            match merge_sub_stores(&subs, Path::new(&sdir), snap_date.as_deref()) {
+                Ok(m) => {
+                    println!(
+                        "klaw-store merge OK (v{}, laws={}, arts={}, edges={}, ext={}, units={}/{}, norms={}, conflicts={}, cases={})",
+                        m.version,
+                        m.laws_count,
+                        m.arts_count,
+                        m.edges_count,
+                        m.ext_sentinels_count,
+                        m.unique_units_count,
+                        m.total_units_count,
+                        m.norms_count,
+                        m.conflicts_count,
+                        m.cases_count
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("klaw-store merge FAIL: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            usage();
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let d = std::env::temp_dir().join(format!(
+            "klaw_store_main_{}_{}_{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn copy_abrv_catalog_rejects_same_path_and_keeps_content() {
+        let d = tmp_dir("same");
+        let store = d.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let abrv = store.join("_ls_abrv.jsonl");
+        let body = "{\"law_id\":\"001\",\"abrv\":\"가\",\"name\":\"가법\"}\n";
+        std::fs::write(&abrv, body).unwrap();
+        let err = copy_abrv_catalog(abrv.to_str().unwrap(), store.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("같은 파일"), "{err}");
+        assert_eq!(std::fs::read_to_string(&abrv).unwrap(), body);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn copy_abrv_catalog_replaces_atomically_and_failure_keeps_old_file() {
+        let d = tmp_dir("replace");
+        let store = d.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let old = store.join("_ls_abrv.jsonl");
+        std::fs::write(&old, "old\n").unwrap();
+        // 없는 원본: 오류를 내고 기존 파일을 그대로 둔다.
+        let err = copy_abrv_catalog(
+            d.join("missing.jsonl").to_str().unwrap(),
+            store.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.contains("--abrv"), "{err}");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "old\n");
+        // 정상 복사: 내용이 바뀌고 임시 파일이 남지 않는다.
+        let src = d.join("catalog.jsonl");
+        std::fs::write(&src, "new\n").unwrap();
+        copy_abrv_catalog(src.to_str().unwrap(), store.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "new\n");
+        let leftovers: Vec<_> = std::fs::read_dir(&store)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

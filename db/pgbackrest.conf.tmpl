@@ -1,0 +1,27 @@
+# pgBackRest 설정 템플릿 (#147 2b)
+# 실제 배포 시 경로(<PGDATA>, <BACKUP_REPO>)와 사용자 계정을 환경에 맞게 채워 사용한다.
+# 클러스터 초기화 시 반드시 `initdb --data-checksums` 를 사용한다.
+#
+# PostgreSQL postgresql.conf 권장 항목:
+#   archive_mode = on
+#   archive_command = 'pgbackrest --stanza=klaw archive-push %p'
+#   wal_level = replica
+#   max_wal_senders = 3
+#   shared_buffers = 2GB
+#   work_mem = 64MB
+#   maintenance_work_mem = 1GB
+
+[global]
+repo1-path=<BACKUP_REPO>
+repo1-retention-full=2
+repo1-retention-diff=7
+compress-type=lz4
+compress-level=3
+start-fast=y
+process-max=2
+log-level-console=info
+log-level-file=detail
+
+[klaw]
+pg1-path=<PGDATA>
+pg1-port=5432

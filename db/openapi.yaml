@@ -1,0 +1,479 @@
+openapi: 3.1.0
+info:
+  title: Klaw Plane 2 Read-Only Query API
+  version: 0.1.0
+  description: >
+    Klaw 2-Plane 아키텍처(#388 Part 5)의 읽기 전용 서빙 계약.
+    기준일(`as_of`) 미지정 시 Plane 1 로컬 CSR 그래프(`klaw.graph`)로, 과거 기준일 지정 시
+    Plane 2 PostgreSQL 17 `daterange`(`valid @> as_of`)로 라우팅하여 시점 불일치(temporal skew)를 차단한다.
+  license:
+    name: Apache-2.0
+paths:
+  /v1/health:
+    get:
+      operationId: getHealth
+      summary: 스토리지 세대 및 DB 연결 상태 조회
+      responses:
+        "200":
+          description: 정상
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+  /v1/laws/{law_id}:
+    get:
+      operationId: getLawVersion
+      summary: 법령 메타데이터 및 지정 기준일 유효 판본 조회
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+        - $ref: "#/components/parameters/AsOfParam"
+      responses:
+        "200":
+          description: 법령 판본 정보
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LawVersion"
+        "404":
+          description: 해당 기준일에 유효한 법령 없음
+  /v1/laws/{law_id}/articles:
+    get:
+      operationId: listLawArticles
+      summary: 법령 소속 조문 목록 조회 (중복 조문 ord 포함)
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+        - $ref: "#/components/parameters/AsOfParam"
+      responses:
+        "200":
+          description: 조문 배열
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ArticleItem"
+  /v1/laws/{law_id}/impact:
+    get:
+      operationId: getImpactClosure
+      summary: 역방향 피인용 영향 폐포 조회 (Plane 1 CSR / Plane 2 impact_law_closure)
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+        - $ref: "#/components/parameters/AsOfParam"
+      responses:
+        "200":
+          description: 영향받는 법령 ID 집합
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImpactClosureResponse"
+  /v1/laws/{law_id}/shortest-path:
+    get:
+      operationId: getShortestImpactPath
+      summary: 목표 법령에서 특정 하위/참조 법령까지의 최단 역영향 경로 조회
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+        - name: from_law_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: max_hops
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 12
+            default: 6
+        - $ref: "#/components/parameters/AsOfParam"
+      responses:
+        "200":
+          description: 홉 순서 경로
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ImpactHop"
+  /v1/findings:
+    get:
+      operationId: listVerifyFindings
+      summary: Lean 4 검증 발견(등급 A/B/C/M) 필터 조회
+      parameters:
+        - name: law_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: grade
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [A, B, C, M]
+        - name: signal
+          in: query
+          required: false
+          description: 기계적 신호(paraJump·itemJump·delegationUnreceived) 분리 조회. only는 신호만, exclude는 신호 제외
+          schema:
+            type: string
+            enum: [only, exclude]
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          description: 검증 발견 목록
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/VerifyFinding"
+  /v1/cases:
+    get:
+      operationId: searchCases
+      summary: 판례 검색 (사건번호·사건명·법원·판시사항, 선고일 내림차순)
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: 판례 목록과 전체 건수
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CaseListResponse"
+  /v1/cases/{law_id}:
+    get:
+      operationId: getCaseDetail
+      summary: 판례 상세 (메타데이터·본문 절·인용 법령·발견)
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+      responses:
+        "200":
+          description: 판례 상세
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CaseDetail"
+        "404":
+          description: 해당 판례 없음
+  /v1/findings/{finding_id}:
+    get:
+      operationId: getVerifyFinding
+      summary: 검증 발견 상세(충돌 쌍 조항·조문 원문·등급 표기)
+      parameters:
+        - name: finding_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: 검증 발견 상세
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FindingDetail"
+        "400":
+          description: 발견 id 형식 오류
+        "404":
+          description: 발견 없음
+  /v1/workers/{worker_id}:
+    delete:
+      operationId: deleteWorkerNode
+      summary: 워커 등록 기록 삭제 (레지스트리·코디네이터 상태 파일에서 제거)
+      description: >
+        본문 `{"confirm": true}` 확인이 필요하다. 살아 있는 워커는 다음
+        heartbeat에서 재등록되며, 진행 중 임대 작업 기록은 건드리지 않는다.
+      parameters:
+        - name: worker_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm:
+                  type: boolean
+      responses:
+        "200":
+          description: 삭제 결과
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: confirm 확인 없음
+        "404":
+          description: 해당 워커 없음
+components:
+  parameters:
+    LawIdParam:
+      name: law_id
+      in: path
+      required: true
+      description: 정규 법령 식별자 (`kind:id`, 예 `law:001872`)
+      schema:
+        type: string
+    AsOfParam:
+      name: as_of
+      in: query
+      required: false
+      description: 시점 질의 기준일 (`YYYY-MM-DD`). 생략 시 최신 Plane 1 스냅샷 사용.
+      schema:
+        type: string
+        format: date
+  schemas:
+    HealthStatus:
+      type: object
+      required: [ok, plane1_generation, snap_date]
+      properties:
+        ok:
+          type: boolean
+        plane1_generation:
+          type: integer
+        snap_date:
+          type: string
+        plane2_pg_enabled:
+          type: boolean
+    LawVersion:
+      type: object
+      required: [mst, law_id, kind, level, name, effective, valid]
+      properties:
+        mst:
+          type: string
+        law_id:
+          type: string
+        kind:
+          type: string
+        level:
+          type: string
+        name:
+          type: string
+        promulgated:
+          type: [string, "null"]
+          format: date
+        effective:
+          type: string
+          format: date
+        valid:
+          type: string
+    ArticleItem:
+      type: object
+      required: [mst, law_id, part, jo, jo_br, ord, title, text]
+      properties:
+        mst:
+          type: string
+        law_id:
+          type: string
+        part:
+          type: string
+        jo:
+          type: integer
+        jo_br:
+          type: integer
+        ord:
+          type: integer
+        title:
+          type: string
+        text:
+          type: string
+    ImpactClosureResponse:
+      type: object
+      required: [target_law_id, plane, impacted_law_ids]
+      properties:
+        target_law_id:
+          type: string
+        as_of:
+          type: [string, "null"]
+        plane:
+          type: string
+          enum: [plane1_csr, plane2_pg]
+        impacted_law_ids:
+          type: array
+          items:
+            type: string
+    ImpactHop:
+      type: object
+      required: [hop, law_id, via_kind]
+      properties:
+        hop:
+          type: integer
+        law_id:
+          type: string
+        via_kind:
+          type: string
+          enum: [cite, delegate, junyong, amend]
+    CaseSummary:
+      type: object
+      required: [law_id, case_no, case_name, court, judgment_type, case_type, holding_excerpt]
+      properties:
+        law_id: { type: string }
+        case_no: { type: string }
+        case_name: { type: string }
+        court: { type: string }
+        decided_on: { type: [string, "null"], format: date }
+        judgment_type: { type: string }
+        case_type: { type: string }
+        holding_excerpt: { type: string }
+    CaseListResponse:
+      type: object
+      required: [total, items]
+      properties:
+        total: { type: integer }
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/CaseSummary"
+    CaseSection:
+      type: object
+      required: [title, text]
+      properties:
+        title: { type: string }
+        text: { type: string }
+    CaseCitedLaw:
+      type: object
+      required: [law_id, name, kind, level]
+      properties:
+        law_id: { type: string }
+        name: { type: string }
+        kind: { type: string }
+        level: { type: string }
+    CaseDetail:
+      type: object
+      required: [law_id, case_no, case_name, court, judgment_type, case_type, holding, cited_statutes, cited_cases, sections, cited_laws, findings]
+      properties:
+        law_id: { type: string }
+        case_no: { type: string }
+        case_name: { type: string }
+        court: { type: string }
+        decided_on: { type: [string, "null"], format: date }
+        judgment_type: { type: string }
+        case_type: { type: string }
+        holding: { type: string }
+        cited_statutes: { type: string }
+        cited_cases: { type: string }
+        sections:
+          type: array
+          items:
+            $ref: "#/components/schemas/CaseSection"
+        cited_laws:
+          type: array
+          items:
+            $ref: "#/components/schemas/CaseCitedLaw"
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/VerifyFinding"
+    VerifyFinding:
+      type: object
+      required: [id, snap_date, law_id, finding_kind, grade, lean_theorem, summary]
+      properties:
+        id:
+          type: integer
+        snap_date:
+          type: string
+          format: date
+        law_id:
+          type: string
+        peer_law_id:
+          type: [string, "null"]
+        finding_kind:
+          type: string
+        grade:
+          type: string
+          enum: [A, B, C, M]
+        lean_theorem:
+          type: string
+        summary:
+          type: string
+        art_a:
+          type: string
+          description: 충돌 한쪽 조항 표기 (예 `제5조 제1항`)
+        art_b:
+          type: string
+          description: 충돌 상대 조항 표기
+        merged_count:
+          type: integer
+          description: 표시 동일 발견이 합쳐진 건수 (1이면 중복 없음)
+    FindingPlace:
+      type: object
+      required: [law, resolved_law_id, art, quote]
+      properties:
+        law:
+          type: string
+        resolved_law_id:
+          type: string
+        art:
+          type: string
+        quote:
+          type: string
+          description: 해당 조 규범 원문. 찾지 못하면 빈 문자열
+    FindingDetail:
+      allOf:
+        - $ref: "#/components/schemas/VerifyFinding"
+        - type: object
+          required: [grade_label, places]
+          properties:
+            grade_label:
+              type: string
+            places:
+              type: array
+              items:
+                $ref: "#/components/schemas/FindingPlace"
+# Undocumented legacy klaw-serve routes tracked for v1 migration
+x-klaw-undocumented-legacy-routes:
+  - path: /v1/search
+    x-klaw-status: undocumented-legacy
+  - path: /v1/laws
+    x-klaw-status: undocumented-legacy
+  - path: /v1/laws/{law_id}/graph
+    x-klaw-status: undocumented-legacy
+  - path: /v1/laws/{law_id}/citations
+    x-klaw-status: undocumented-legacy
+  - path: /v1/laws/{law_id}/delegations
+    x-klaw-status: undocumented-legacy
+  - path: /v1/laws/{law_id}/norms
+    x-klaw-status: undocumented-legacy
+  - path: /v1/laws/{law_id}/timeline
+    x-klaw-status: undocumented-legacy
+  - path: /v1/findings/summary
+    x-klaw-status: undocumented-legacy
+  - path: /v1/stats
+    x-klaw-status: undocumented-legacy
+  - path: /v1/metrics
+    x-klaw-status: undocumented-legacy
+  - path: /v1/version
+    x-klaw-status: undocumented-legacy

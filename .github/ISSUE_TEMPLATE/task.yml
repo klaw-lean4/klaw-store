@@ -1,0 +1,10 @@
+name: Task
+description: Track an implementation or maintenance task
+labels: ["task"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal & Acceptance Criteria
+    validations:
+      required: true
