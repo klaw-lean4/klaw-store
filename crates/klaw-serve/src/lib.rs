@@ -5237,8 +5237,14 @@ pub fn classify_case_outcome(
     sections: &[CaseSection],
     judgment_type: &str,
 ) -> (&'static str, &'static str) {
-    const POS: &[&str] = &["인용", "파기", "취소", "무죄", "위헌", "(적극)"];
-    const NEG: &[&str] = &["기각", "상고기각", "합헌", "유죄", "각하", "(소극)"];
+    if judgment_type.contains("국패") || judgment_type.contains("납세자승") {
+        return ("positive", "인용/파기/적극");
+    }
+    if judgment_type.contains("국승") {
+        return ("negative", "기각/유죄/소극");
+    }
+    const POS: &[&str] = &["인용", "파기", "취소", "무죄", "위헌", "(적극)", "위법함", "부당함"];
+    const NEG: &[&str] = &["기각", "상고기각", "합헌", "유죄", "각하", "(소극)", "적법함"];
     let check_text = |text: &str| -> Option<(&'static str, &'static str)> {
         if POS.iter().any(|k| text.contains(k)) {
             return Some(("positive", "인용/파기/적극"));
@@ -5517,6 +5523,7 @@ fn compute_v1_etag(
     manifest_version: u64,
     norm_path: &str,
     query: &BTreeMap<String, String>,
+    body: &[u8],
 ) -> String {
     let mut canonical_query = String::new();
     for (idx, (k, v)) in query.iter().enumerate() {
@@ -5527,8 +5534,14 @@ fn compute_v1_etag(
         canonical_query.push('=');
         canonical_query.push_str(v);
     }
+    let mut bh: u64 = 0xcbf29ce484222325;
+    for &b in body {
+        bh ^= b as u64;
+        bh = bh.wrapping_mul(0x100000001b3);
+    }
+    let body_hex = format!("{bh:016x}");
     let ver_str = manifest_version.to_string();
-    let hash = fnv1a_64(&[&ver_str, norm_path, &canonical_query]);
+    let hash = fnv1a_64(&[&ver_str, norm_path, &canonical_query, &body_hex]);
     format!("\"v{manifest_version}-{hash:016x}\"")
 }
 
@@ -5601,7 +5614,7 @@ pub fn handle_request_with_body_and_headers(
         && (norm_path.starts_with("/v1/") || norm_path == "/openapi.yaml")
     {
         if let Ok(query) = parse_query_map(raw_query) {
-            let etag = compute_v1_etag(state.manifest.version, norm_path, &query);
+            let etag = compute_v1_etag(state.manifest.version, norm_path, &query, &resp.body);
             if if_none_match.is_some_and(|hdr| etag_matches(hdr, &etag)) {
                 resp = HttpResponse {
                     status: 304,
