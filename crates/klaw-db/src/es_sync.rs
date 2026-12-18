@@ -77,7 +77,7 @@ fn consumer_lock_path_in(dir: &std::path::Path, consumer: &str) -> std::path::Pa
     // UID 가 다르면 잠금도 갈리므로, 계정을 넘나드는 직렬화가 필요하면
     // KLAW_ES_SYNC_LOCK_DIR 을 공유 디렉터리로 지정해야 한다(네임스페이스 간도 마찬가지).
     #[cfg(unix)]
-    let uid = unsafe { libc_getuid() };
+    let uid = libc_getuid();
     #[cfg(not(unix))]
     let uid = 0u32;
     dir.join(format!("klaw-es-sync-{uid}-{hex}.lock"))

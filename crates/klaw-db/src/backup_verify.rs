@@ -284,7 +284,7 @@ fn compare_hash_sets(
             *map.entry((h.as_str(), kind.as_str())).or_default() += 1;
         }
         map
-    };
+    }
     let live_counts = counts(live_rows);
     let restored_counts = counts(restored_rows);
     let matched = live_counts == restored_counts;
