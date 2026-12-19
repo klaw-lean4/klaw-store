@@ -104,25 +104,50 @@ fn xml_tag_text(xml: &str, tag: &str) -> String {
     body.trim().to_string()
 }
 
+fn parse_ingest_jobs(raw: Option<&str>) -> Result<usize, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(8);
+    };
+    let n = s
+        .parse::<usize>()
+        .map_err(|_| format!("잘못된 KLAW_INGEST_JOBS 값 (1..=32 정수 필요): {s}"))?;
+    if !(1..=32).contains(&n) {
+        return Err(format!("KLAW_INGEST_JOBS 범위 초과 (1..=32 허용): {n}"));
+    }
+    Ok(n)
+}
+
 /// 스냅샷 판례 디렉터리(`body/*.xml` 또는 `*.xml`)에서 판례 메타데이터를 수집한다(#922).
 ///
 /// 판례 XML이 아닌 파일은 건너뛴다. 같은 `law_id`가 겹치면 먼저 읽은 것을 유지하고,
 /// 결과는 `law_id` 오름차순으로 결정적이다.
 pub fn collect_case_meta(meta_dir: &Path) -> Result<Vec<StoredCaseMeta>, String> {
+    let raw = std::env::var("KLAW_INGEST_JOBS").ok();
+    let jobs = parse_ingest_jobs(raw.as_deref())?;
+    collect_case_meta_with_jobs(meta_dir, jobs)
+}
+
+fn collect_case_meta_with_jobs(meta_dir: &Path, jobs: usize) -> Result<Vec<StoredCaseMeta>, String> {
     let body_dir = meta_dir.join("body");
     let scan_dir = if body_dir.is_dir() { body_dir } else { meta_dir.to_path_buf() };
-    let mut files: Vec<PathBuf> = fs::read_dir(&scan_dir)
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&scan_dir)
         .map_err(|e| format!("판례 메타 디렉터리 읽기 실패 {}: {e}", scan_dir.display()))?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("xml"))
-        .collect();
+    {
+        let entry = entry.map_err(|e| {
+            format!("판례 메타 디렉터리 항목 읽기 실패 {}: {e}", scan_dir.display())
+        })?;
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("xml") {
+            files.push(p);
+        }
+    }
     files.sort();
-    let mut by_id: BTreeMap<String, StoredCaseMeta> = BTreeMap::new();
-    for f in files {
-        let xml = fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+
+    fn read_one(f: &Path) -> Result<Option<StoredCaseMeta>, String> {
+        let xml = fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
         if !xml.contains("PrecService") && !xml.contains("판례정보일련번호") {
-            continue;
+            return Ok(None);
         }
         let serial = {
             let tag_serial = xml_tag_text(&xml, "판례정보일련번호");
@@ -137,11 +162,10 @@ pub fn collect_case_meta(meta_dir: &Path) -> Result<Vec<StoredCaseMeta>, String>
             }
         };
         if serial.is_empty() {
-            continue;
+            return Ok(None);
         }
-        let law_id = format!("PREC{serial}");
-        by_id.entry(law_id.clone()).or_insert_with(|| StoredCaseMeta {
-            law_id,
+        Ok(Some(StoredCaseMeta {
+            law_id: format!("PREC{serial}"),
             case_no: xml_tag_text(&xml, "사건번호"),
             case_name: xml_tag_text(&xml, "사건명"),
             court: xml_tag_text(&xml, "법원명"),
@@ -151,7 +175,39 @@ pub fn collect_case_meta(meta_dir: &Path) -> Result<Vec<StoredCaseMeta>, String>
             holding: xml_tag_text(&xml, "판시사항"),
             cited_statutes: xml_tag_text(&xml, "참조조문"),
             cited_cases: xml_tag_text(&xml, "참조판례"),
-        });
+        }))
+    }
+
+    // 실코퍼스는 XML이 16만 개 이상이라 순차 읽기가 동기화를 지배한다.
+    // 청크 병렬로 읽되 병합 순서는 파일 정렬 순서를 유지해 결정적이다.
+    let jobs = jobs.clamp(1, 32);
+    let chunk = files.len().div_ceil(jobs).max(1);
+    let chunks: Vec<&[PathBuf]> = files.chunks(chunk).collect();
+    let results: Vec<Result<Vec<StoredCaseMeta>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|c| {
+                scope.spawn(move || {
+                    let mut out = Vec::new();
+                    for f in *c {
+                        if let Some(m) = read_one(f)? {
+                            out.push(m);
+                        }
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("판례 메타 수집 스레드 패닉".to_string())))
+            .collect()
+    });
+    let mut by_id: BTreeMap<String, StoredCaseMeta> = BTreeMap::new();
+    for r in results {
+        for m in r? {
+            by_id.entry(m.law_id.clone()).or_insert(m);
+        }
     }
     Ok(by_id.into_values().collect())
 }
@@ -175,7 +231,7 @@ fn case_meta_fingerprint(meta_dir: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-fn case_meta_bytes(cases: &[StoredCaseMeta]) -> Result<Vec<u8>, String> {
+pub fn case_meta_bytes(cases: &[StoredCaseMeta]) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     for c in cases {
         serde_json::to_writer(&mut buf, c).map_err(|e| e.to_string())?;
@@ -2214,6 +2270,267 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
     #[test]
+    fn attach_cases_generation_bumps_version_and_keeps_artifacts() {
+        let root = std::env::temp_dir().join(format!("klaw_attach_cases_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::write(
+            build_out.join("state.json"),
+            "{\"sha256\":{\"PREC207120\":\"aa\"}}",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            "{\"law\":\"PREC207120\",\"law_name\":\"판례 2019도1503\",\"art\":200000000,\"para\":1,\"item\":0,\"sent\":0,\"idx\":0,\"mod\":\"DECL\",\"subj\":\"사람\",\"act\":\"적용\",\"text\":\"제외된다.\"}\n",
+        )
+        .unwrap();
+        let m1 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        assert_eq!(m1.cases_count, 0);
+        let cases = vec![StoredCaseMeta {
+            law_id: "PREC207120".into(),
+            case_no: "2019도1503".into(),
+            court: "대법원".into(),
+            decided_on: "20190411".into(),
+            ..Default::default()
+        }];
+        let bytes = case_meta_bytes(&cases).unwrap();
+        let m2 = crate::manifest::attach_cases_generation(&store_dir, &bytes, cases.len()).unwrap();
+        assert_eq!(m2.version, m1.version + 1);
+        assert_eq!(m2.cases_count, 1);
+        assert_eq!(m2.laws_count, m1.laws_count);
+        let (mv, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mv.cases_count, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attach_cases_rerun_is_idempotent_and_changed_meta_bumps() {
+        let root = std::env::temp_dir().join(format!("klaw_attach_idem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::write(
+            build_out.join("state.json"),
+            "{\"sha256\":{\"PREC207120\":\"aa\",\"PREC207121\":\"bb\"}}",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            "{\"law\":\"PREC207120\",\"law_name\":\"판례 2019도1503\",\"art\":200000000,\"para\":1,\"item\":0,\"sent\":0,\"idx\":0,\"mod\":\"DECL\",\"subj\":\"사람\",\"act\":\"적용\",\"text\":\"제외된다.\"}\n",
+        )
+        .unwrap();
+        let m1 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        let one = vec![StoredCaseMeta {
+            law_id: "PREC207120".into(),
+            case_no: "2019도1503".into(),
+            court: "대법원".into(),
+            ..Default::default()
+        }];
+        let one_bytes = case_meta_bytes(&one).unwrap();
+        let m2 =
+            crate::manifest::attach_cases_generation(&store_dir, &one_bytes, one.len()).unwrap();
+        assert_eq!(m2.version, m1.version + 1);
+        let listed = |dir: &Path| -> Vec<String> {
+            let mut v: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let before = listed(&store_dir);
+        // 같은 입력으로 다시 붙이면 새 세대·파일 없이 현재 매니페스트를 그대로 돌려준다.
+        let again =
+            crate::manifest::attach_cases_generation(&store_dir, &one_bytes, one.len()).unwrap();
+        assert_eq!(again.version, m2.version);
+        assert_eq!(again.cases_file, m2.cases_file);
+        assert_eq!(listed(&store_dir), before);
+        let (mv, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mv.version, m2.version);
+
+        // 내용이 바뀌면 새 세대를 만들고 두 건을 담는다.
+        let two = vec![
+            StoredCaseMeta {
+                law_id: "PREC207120".into(),
+                case_no: "2019도1503".into(),
+                ..Default::default()
+            },
+            StoredCaseMeta {
+                law_id: "PREC207121".into(),
+                case_no: "2019도1504".into(),
+                ..Default::default()
+            },
+        ];
+        let two_bytes = case_meta_bytes(&two).unwrap();
+        let m3 =
+            crate::manifest::attach_cases_generation(&store_dir, &two_bytes, two.len()).unwrap();
+        assert_eq!(m3.version, m2.version + 1);
+        assert_eq!(m3.cases_count, 2);
+        let cpath = store_dir.join(m3.cases_file.as_ref().unwrap());
+        assert_eq!(fs::read(&cpath).unwrap(), two_bytes);
+        let (mv3, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mv3.cases_count, 2);
+
+        // 이전 세대 파일은 남아 있고 CURRENT 를 되돌리면 그대로 검증된다.
+        assert!(store_dir.join("manifest.v1.json").is_file());
+        assert!(store_dir.join(m2.cases_file.as_ref().unwrap()).is_file());
+        let v3_manifest_before = fs::read(store_dir.join(format!("manifest.v{}.json", m3.version))).unwrap();
+        let v3_cases_before = fs::read(store_dir.join(m3.cases_file.as_ref().unwrap())).unwrap();
+        fs::write(
+            store_dir.join("CURRENT"),
+            format!("manifest.v{}.json\n", m2.version),
+        )
+        .unwrap();
+        let (mv2, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mv2.version, m2.version);
+        assert_eq!(mv2.cases_count, 1);
+
+        // CURRENT 를 m2 로 되돌린 상태에서 새 메타를 attach 해도 보관 중이던 상위 세대(m3)를
+        // 덮어쓰지 않고 그 다음 버전(m3.version + 1)으로 커밋해야 한다(INV-07).
+        let three = vec![
+            StoredCaseMeta {
+                law_id: "PREC207120".into(),
+                case_no: "2019도1503".into(),
+                ..Default::default()
+            },
+            StoredCaseMeta {
+                law_id: "PREC207122".into(),
+                case_no: "2019도1505".into(),
+                ..Default::default()
+            },
+        ];
+        let three_bytes = case_meta_bytes(&three).unwrap();
+        let m4 = crate::manifest::attach_cases_generation(&store_dir, &three_bytes, three.len()).unwrap();
+        assert_eq!(m4.version, m3.version + 1);
+        assert_eq!(
+            fs::read(store_dir.join(format!("manifest.v{}.json", m3.version))).unwrap(),
+            v3_manifest_before,
+            "롤백 전 상위 세대 매니페스트가 보존되어야 한다"
+        );
+        assert_eq!(
+            fs::read(store_dir.join(m3.cases_file.as_ref().unwrap())).unwrap(),
+            v3_cases_before,
+            "롤백 전 상위 세대 cases 파일이 보존되어야 한다"
+        );
+
+        // cases_count 와 실제 JSONL 행 수가 어긋나면 거부해야 한다(INV-02).
+        let mismatch_err =
+            crate::manifest::attach_cases_generation(&store_dir, &three_bytes, three.len() + 1)
+                .unwrap_err();
+        assert!(mismatch_err.contains("행 수"), "{mismatch_err}");
+
+        // 디스크의 현재 세대 cases 파일이 변조됐으면 매니페스트 해시만 믿고 무동작(no-op)으로
+        // 넘기지 않고 새 세대로 복구해야 한다(INV-03/INV-10).
+        let corrupted = store_dir.join(m4.cases_file.as_ref().unwrap());
+        fs::write(&corrupted, b"corrupted\n").unwrap();
+        let repaired =
+            crate::manifest::attach_cases_generation(&store_dir, &three_bytes, three.len()).unwrap();
+        assert!(repaired.version > m4.version);
+        let (mvr, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mvr.version, repaired.version);
+        assert_eq!(mvr.cases_count, 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attach_cases_rejects_empty_meta_and_keeps_current() {
+        let root = std::env::temp_dir().join(format!("klaw_attach_empty_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::write(
+            build_out.join("state.json"),
+            "{\"sha256\":{\"PREC207120\":\"aa\"}}",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            "{\"law\":\"PREC207120\",\"law_name\":\"판례 2019도1503\",\"art\":200000000,\"para\":1,\"item\":0,\"sent\":0,\"idx\":0,\"mod\":\"DECL\",\"subj\":\"사람\",\"act\":\"적용\",\"text\":\"제외된다.\"}\n",
+        )
+        .unwrap();
+        let m1 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        // 판례 XML이 없는 디렉터리: 수집 결과 0건이면 오류로 드러내고 CURRENT 를 바꾸지 않는다.
+        let empty_dir = root.join("empty_prec");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let cases = collect_case_meta(&empty_dir).unwrap();
+        assert!(cases.is_empty());
+        let bytes = case_meta_bytes(&cases).unwrap();
+        let err = crate::manifest::attach_cases_generation(&store_dir, &bytes, cases.len())
+            .unwrap_err();
+        assert!(err.contains("0건"), "{err}");
+        assert_eq!(
+            fs::read_to_string(store_dir.join("CURRENT")).unwrap().trim(),
+            "manifest.v1.json"
+        );
+        let (mv, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mv.version, m1.version);
+        assert_eq!(mv.cases_count, 0);
+        assert!(mv.cases_file.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attach_cases_seal_verifies_fast_and_detects_cases_corruption() {
+        let root = std::env::temp_dir().join(format!("klaw_attach_seal_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::write(
+            build_out.join("state.json"),
+            "{\"sha256\":{\"PREC207120\":\"aa\"}}",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            "{\"law\":\"PREC207120\",\"law_name\":\"판례 2019도1503\",\"art\":200000000,\"para\":1,\"item\":0,\"sent\":0,\"idx\":0,\"mod\":\"DECL\",\"subj\":\"사람\",\"act\":\"적용\",\"text\":\"제외된다.\"}\n",
+        )
+        .unwrap();
+        ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        // CLI 와 같은 경로(스냅샷 판례 XML 수집 → 바이트 변환 → 붙이기)로 붙인다.
+        let prec = root.join("prec");
+        fs::create_dir_all(prec.join("body")).unwrap();
+        fs::write(
+            prec.join("body/207120.xml"),
+            "<PrecService><판례정보일련번호>207120</판례정보일련번호><사건번호>2019도1503</사건번호><법원명>대법원</법원명></PrecService>",
+        )
+        .unwrap();
+        let cases = collect_case_meta(&prec).unwrap();
+        assert_eq!(cases.len(), 1);
+        let bytes = case_meta_bytes(&cases).unwrap();
+        let m2 =
+            crate::manifest::attach_cases_generation(&store_dir, &bytes, cases.len()).unwrap();
+        // 붙인 세대의 검증 지문이 빠른 검증에서 그대로 통과해야 한다.
+        let (mf, _store, rep) = crate::manifest::open_store_backing_with_verify(
+            &store_dir,
+            crate::manifest::GraphBackingMode::View,
+            crate::manifest::StoreVerifyMode::Fast,
+        )
+        .unwrap();
+        assert_eq!(mf.version, m2.version);
+        assert_eq!(rep.effective, "seal");
+        // cases 파일 변조는 전체 검증과 빠른 검증 모두에서 거부되어야 한다.
+        let cf = store_dir.join(m2.cases_file.clone().unwrap());
+        let mut b = fs::read(&cf).unwrap();
+        let last = b.len() - 2;
+        b[last] ^= 0xff;
+        fs::write(&cf, &b).unwrap();
+        assert!(crate::manifest::verify_store(&store_dir).is_err());
+        assert!(crate::manifest::open_store_backing_with_verify(
+            &store_dir,
+            crate::manifest::GraphBackingMode::View,
+            crate::manifest::StoreVerifyMode::Fast,
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn collect_case_meta_reads_prec_xml_and_skips_others() {
         let root = std::env::temp_dir().join(format!("klaw_case_meta_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -2233,6 +2550,62 @@ mod tests {
         assert_eq!(cases[0].decided_on, "20190411");
         assert_eq!(cases[0].holding, "주·정차된 차만 손괴한 경우\n제외된다");
         assert_eq!(cases[0].cited_cases, "");
+    }
+
+    #[test]
+    fn collect_case_meta_parallel_keeps_sorted_order_and_first_duplicate() {
+        let root = std::env::temp_dir().join(format!("klaw_case_meta_par_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("prec");
+        fs::create_dir_all(&dir).unwrap();
+        // 기본 작업 수(8)보다 많은 파일이라 여러 청크로 나뉜다.
+        for i in 1..=20 {
+            let (serial, case_no) = match i {
+                4 => ("900".to_string(), "먼저".to_string()),
+                18 => ("900".to_string(), "나중".to_string()),
+                _ => (format!("{i:03}"), format!("사건{i}")),
+            };
+            fs::write(
+                dir.join(format!("{i:04}.xml")),
+                format!(
+                    "<PrecService><판례정보일련번호>{serial}</판례정보일련번호><사건번호>{case_no}</사건번호></PrecService>"
+                ),
+            )
+            .unwrap();
+        }
+        let first = collect_case_meta_with_jobs(&dir, 8).unwrap();
+        assert_eq!(first.len(), 19, "중복 일련번호는 한 건으로 합쳐져야 한다");
+        let ids: Vec<&str> = first.iter().map(|c| c.law_id.as_str()).collect();
+        let mut sorted_ids = ids.clone();
+        sorted_ids.sort();
+        assert_eq!(ids, sorted_ids, "결과는 law_id 오름차순이어야 한다");
+        let dup = first.iter().find(|c| c.law_id == "PREC900").unwrap();
+        assert_eq!(
+            dup.case_no, "먼저",
+            "같은 law_id는 파일 정렬 순서로 먼저 읽은 것을 유지한다"
+        );
+        let again = collect_case_meta_with_jobs(&dir, 1).unwrap();
+        assert_eq!(first, again, "청크 병렬 수집 결과는 순차 수집과 동일하고 결정적이어야 한다");
+        assert_eq!(parse_ingest_jobs(None).unwrap(), 8);
+        assert_eq!(parse_ingest_jobs(Some("16")).unwrap(), 16);
+        assert!(parse_ingest_jobs(Some("abc")).is_err());
+        assert!(parse_ingest_jobs(Some("0")).is_err());
+        assert!(parse_ingest_jobs(Some("33")).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_case_meta_reports_unreadable_xml_error() {
+        let root = std::env::temp_dir().join(format!("klaw_case_meta_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("prec");
+        fs::create_dir_all(dir.join("bad.xml")).unwrap();
+        let err = collect_case_meta(&dir).unwrap_err();
+        assert!(
+            err.contains("bad.xml"),
+            "읽기 실패는 조용히 건너뛰지 않고 오류로 전파한다: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
         fn write_shard_fixture(root: &Path) {
