@@ -11,7 +11,7 @@ path = "src/main.rs"
 anyhow = "1"
 chrono = "0.4"
 hex = "0.4"
-klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.0" }
+klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.1" }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "deflate"] }
 serde = { version = "1", features = ["derive"] }
