@@ -539,15 +539,20 @@ fn try_verified_manifest_meta(
     manifest_path: &Path,
     disk_fnames: &[String],
     is_shard: bool,
-) -> Option<(String, u64, u64, u64)> {
-    let raw = fs::read_to_string(manifest_path).ok()?;
+) -> Result<(String, u64, u64, u64), String> {
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("매니페스트 읽기 실패: {e}"))?;
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() < 2 {
-        return None;
+        return Err(format!("매니페스트 행 수 부족 ({}행)", lines.len()));
     }
     let (entry_lines, footer_line) = (&lines[..lines.len() - 1], lines[lines.len() - 1]);
     if entry_lines.len() != disk_fnames.len() {
-        return None;
+        return Err(format!(
+            "디스크 파일 수({})와 매니페스트 항목 수({}) 불일치",
+            disk_fnames.len(),
+            entry_lines.len()
+        ));
     }
 
     let mut merkle = Sha256::new();
@@ -560,23 +565,53 @@ fn try_verified_manifest_meta(
     let mut sum_rows = 0u64;
     let mut sum_bytes = 0u64;
     for (idx, &line) in entry_lines.iter().enumerate() {
-        let v: Value = serde_json::from_str(line).ok()?;
+        let v: Value = serde_json::from_str(line)
+            .map_err(|e| format!("{}행 JSON 파싱 실패: {e}", idx + 1))?;
         let (key_id, expected_fname, sha) = if is_shard {
-            let sf = v.get("shard_file")?.as_str()?;
-            let sh = v.get("sha256")?.as_str()?;
+            let sf = v
+                .get("shard_file")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{}행 shard_file 누락", idx + 1))?;
+            let sh = v
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{}행 sha256 누락", idx + 1))?;
             (sf, sf.to_string(), sh)
         } else {
-            let lid = v.get("law_id")?.as_str()?;
-            let sh = v.get("sem_sha256")?.as_str()?;
+            let lid = v
+                .get("law_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{}행 law_id 누락", idx + 1))?;
+            let sh = v
+                .get("sem_sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{}행 sem_sha256 누락", idx + 1))?;
             (lid, format!("{lid}.jsonl"), sh)
         };
-        if !is_lower_hex64(sha) || disk_fnames[idx] != expected_fname {
-            return None;
+        if !is_lower_hex64(sha) {
+            return Err(format!("{}행 해시 형식 오류 ({expected_fname})", idx + 1));
         }
-        let rows = v.get("rows")?.as_u64()?;
-        let byte_len = v.get("byte_len")?.as_u64()?;
-        sum_rows = sum_rows.checked_add(rows)?;
-        sum_bytes = sum_bytes.checked_add(byte_len)?;
+        if disk_fnames[idx] != expected_fname {
+            return Err(format!(
+                "{}행 파일 집합 불일치 (디스크={}, 매니페스트={expected_fname})",
+                idx + 1,
+                disk_fnames[idx]
+            ));
+        }
+        let rows = v
+            .get("rows")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{}행 rows 누락", idx + 1))?;
+        let byte_len = v
+            .get("byte_len")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{}행 byte_len 누락", idx + 1))?;
+        sum_rows = sum_rows
+            .checked_add(rows)
+            .ok_or_else(|| "rows 합산 오버플로".to_string())?;
+        sum_bytes = sum_bytes
+            .checked_add(byte_len)
+            .ok_or_else(|| "byte_len 합산 오버플로".to_string())?;
         merkle.update(key_id.as_bytes());
         merkle.update(b"\t");
         merkle.update(sha.as_bytes());
@@ -587,18 +622,34 @@ fn try_verified_manifest_meta(
         merkle.update(b"\n");
     }
 
-    let footer: Value = serde_json::from_str(footer_line).ok()?;
-    let root = footer.get("_merkle_root")?.as_str()?;
-    let count = footer.get("count")?.as_u64()?;
-    let total_rows = footer.get("total_rows")?.as_u64()?;
-    let total_bytes = footer.get("total_bytes")?.as_u64()?;
+    let footer: Value = serde_json::from_str(footer_line)
+        .map_err(|e| format!("푸터 JSON 파싱 실패: {e}"))?;
+    let root = footer
+        .get("_merkle_root")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "푸터 _merkle_root 누락".to_string())?;
+    let count = footer
+        .get("count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "푸터 count 누락".to_string())?;
+    let total_rows = footer
+        .get("total_rows")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "푸터 total_rows 누락".to_string())?;
+    let total_bytes = footer
+        .get("total_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "푸터 total_bytes 누락".to_string())?;
     if !is_lower_hex64(root)
         || count == 0
         || count != entry_lines.len() as u64
         || total_rows != sum_rows
         || total_bytes != sum_bytes
     {
-        return None;
+        return Err(format!(
+            "푸터 집계 불일치 (count={count}/{}, rows={total_rows}/{sum_rows}, bytes={total_bytes}/{sum_bytes})",
+            entry_lines.len()
+        ));
     }
     let digest = merkle.finalize();
     let mut computed_root = String::with_capacity(64);
@@ -607,13 +658,13 @@ fn try_verified_manifest_meta(
         let _ = write!(&mut computed_root, "{b:02x}");
     }
     if computed_root != root {
-        return None;
+        return Err("머클 루트 해시 불일치".to_string());
     }
-    Some((computed_root, count, total_rows, total_bytes))
+    Ok((computed_root, count, total_rows, total_bytes))
 }
 
-/// `_manifest.jsonl` 의 모든 항목·머클 루트·디스크 파일 집합 대조를 통과하면 개별 파일 열람 없이
-/// 검증된 머클 루트 지문을 반영하고, 불일치·부재·손상 시 전수 내용 SHA-256 으로 안전 폴백한다 (#18).
+/// _manifest.jsonl 의 모든 항목·머클 루트·디스크 파일 집합 대조를 통과하면 개별 파일 열람 없이
+/// 검증된 머클 루트 지문을 반영하고, 불일치·손상 시 사유를 기록한 뒤 전수 내용 SHA-256 으로 안전 폴백한다 (#18).
 fn hash_dir_with_manifest_or_fallback(
     outer: &mut Sha256,
     label_prefix: &str,
@@ -633,7 +684,6 @@ fn hash_dir_with_manifest_or_fallback(
             .ok_or_else(|| format!("비UTF-8 파일명 거부: {}", ent.path().display()))?
             .to_string();
         let p = ent.path();
-        // Step 5 실제 적재 경로와 동일하게 심볼릭 링크 대상 정규 파일(`p.is_file()`)도 포함한다.
         if !p.is_file() || !fname.ends_with(".jsonl") {
             continue;
         }
@@ -657,17 +707,23 @@ fn hash_dir_with_manifest_or_fallback(
     let manifest_path = dir.join("_manifest.jsonl");
     if manifest_path.is_file() {
         let disk_fnames: Vec<String> = disk_entries.iter().map(|(n, _)| n.clone()).collect();
-        if let Some((root, count, total_rows, total_bytes)) =
-            try_verified_manifest_meta(&manifest_path, &disk_fnames, is_shard)
-        {
-            outer.update(label_prefix.as_bytes());
-            outer.update(b":verified_manifest\0");
-            outer.update(count.to_le_bytes());
-            outer.update(total_rows.to_le_bytes());
-            outer.update(total_bytes.to_le_bytes());
-            outer.update(root.as_bytes());
-            outer.update(b"\0");
-            return Ok(());
+        match try_verified_manifest_meta(&manifest_path, &disk_fnames, is_shard) {
+            Ok((root, count, total_rows, total_bytes)) => {
+                outer.update(label_prefix.as_bytes());
+                outer.update(b":verified_manifest\0");
+                outer.update(count.to_le_bytes());
+                outer.update(total_rows.to_le_bytes());
+                outer.update(total_bytes.to_le_bytes());
+                outer.update(root.as_bytes());
+                outer.update(b"\0");
+                return Ok(());
+            }
+            Err(reason) => {
+                eprintln!(
+                    "[주의] klaw-store: 매니페스트 검증 실패로 전수 SHA-256 해싱으로 폴백합니다 ({}): {reason}",
+                    manifest_path.display()
+                );
+            }
         }
     }
 
