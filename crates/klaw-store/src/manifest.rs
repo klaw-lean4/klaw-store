@@ -172,6 +172,67 @@ pub fn next_generation_version(store_dir: &Path) -> u64 {
     max_v + 1
 }
 
+/// 기존 세대의 아티팩트는 그대로 두고 판례 메타데이터 파일만 붙인 새 세대를 커밋한다(#922).
+///
+/// 병합 스토어처럼 하위 스토어가 없어 전체 재적재가 비싼 경우, 메타데이터만
+/// 새 세대(`cases.v{N}.jsonl` + 매니페스트 + 검증 지문)로 얹고 `CURRENT`를
+/// 원자적으로 교체한다. 이전 세대는 그대로 남아 되돌릴 수 있다.
+///
+/// 같은 판례 메타데이터(해시·건수·파일이 모두 일치)가 현재 세대에 이미 붙어 있으면
+/// 새 세대를 만들지 않고 현재 매니페스트를 그대로 돌려준다(재실행 멱등성). 붙일 메타데이터가
+/// 0건이면 잘못된 입력 디렉터리로 기존 판례 메타를 덮어쓰지 않도록 오류로 드러낸다.
+pub fn attach_cases_generation(
+    store_dir: &Path,
+    cases_bytes: &[u8],
+    cases_count: usize,
+) -> Result<StoreManifest, String> {
+    let cur = load_current_manifest(store_dir)?;
+    if cases_count == 0 {
+        return Err("붙일 판례 메타데이터가 0건입니다 (판례 XML 디렉터리 확인)".into());
+    }
+    let cases_sha256 = sha256_bytes(cases_bytes);
+    if cur.cases_count == cases_count
+        && cur.cases_sha256.as_deref() == Some(cases_sha256.as_str())
+        && cur
+            .cases_file
+            .as_deref()
+            .is_some_and(|f| validate_rel_filename(f).is_ok() && store_dir.join(f).is_file())
+    {
+        return Ok(cur);
+    }
+    let version = next_generation_version(store_dir).max(cur.version + 1);
+    let gen_prefix = format!("v{version}");
+    let cases_file = format!("cases.{gen_prefix}.jsonl");
+    write_fsync(&store_dir.join(&cases_file), cases_bytes)?;
+    let mut manifest = cur;
+    manifest.version = version;
+    manifest.cases_sha256 = Some(cases_sha256);
+    manifest.cases_file = Some(cases_file);
+    manifest.cases_count = cases_count;
+    let manifest_name = format!("manifest.{gen_prefix}.json");
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    write_fsync(&store_dir.join(&manifest_name), &manifest_bytes)?;
+    seal::write_seal_for_generation(
+        store_dir,
+        version,
+        &manifest_name,
+        &manifest,
+        &manifest_bytes,
+    )?;
+    let cur_tmp = store_dir.join(format!("CURRENT.{}.tmp", std::process::id()));
+    let cur_dst = store_dir.join("CURRENT");
+    write_fsync(&cur_tmp, format!("{manifest_name}\n").as_bytes())?;
+    if let Err(e) = fs::rename(&cur_tmp, &cur_dst) {
+        let _ = fs::remove_file(&cur_tmp);
+        return Err(format!("CURRENT 교체 실패: {e}"));
+    }
+    #[cfg(unix)]
+    if let Ok(dir_fh) = fs::File::open(store_dir) {
+        let _ = dir_fh.sync_all();
+    }
+    Ok(manifest)
+}
+
 /// 새 세대(`v{N}`)를 불변 파일로 기록한 뒤 `CURRENT`를 원자적으로 교체한다.
 pub fn commit_generation(
     store_dir: &Path,

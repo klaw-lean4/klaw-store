@@ -1,19 +1,22 @@
 //! `klaw-store` CLI (`#388` Part 2):
 //! - `klaw-store verify [--store] <STORE_DIR>`
 //! - `klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]`
+//! - `klaw-store attach-cases --store <STORE_DIR> --case-meta-dir SNAP_PREC_DIR`
 //! - `klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]`
 //! - `klaw-store export-report --store <STORE_DIR> --out <OUT_DIR>`
 //! - `klaw-store export-lean --store <STORE_DIR> --out <OUT_DIR>`
 
 use klaw_store::export::{export_lean, export_report};
-use klaw_store::ingest::{ingest_build_dir_with_options, merge_sub_stores};
-use klaw_store::manifest::verify_store;
+use klaw_store::ingest::{
+    case_meta_bytes, collect_case_meta, ingest_build_dir_with_options, merge_sub_stores,
+};
+use klaw_store::manifest::{attach_cases_generation, verify_store};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]\n  klaw-store export-report --store <STORE_DIR> --out <OUT_DIR>\n  klaw-store export-lean --store <STORE_DIR> --out <OUT_DIR>"
+        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]\n  klaw-store attach-cases --store <STORE_DIR> --case-meta-dir SNAP_PREC_DIR\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]\n  klaw-store export-report --store <STORE_DIR> --out <OUT_DIR>\n  klaw-store export-lean --store <STORE_DIR> --out <OUT_DIR>"
     );
 }
 
@@ -194,6 +197,49 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("klaw-store ingest FAIL: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("attach-cases") => {
+            let mut store_dir: Option<String> = None;
+            let mut case_meta_dir: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--store" if i + 1 < args.len() => {
+                        store_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--case-meta-dir" if i + 1 < args.len() => {
+                        case_meta_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("알 수 없는 인자: {other}");
+                        usage();
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(sdir), Some(meta)) = (store_dir, case_meta_dir) else {
+                usage();
+                return ExitCode::from(2);
+            };
+            let run = collect_case_meta(Path::new(&meta)).and_then(|cases| {
+                let bytes = case_meta_bytes(&cases)?;
+                attach_cases_generation(Path::new(&sdir), &bytes, cases.len())
+            });
+            match run {
+                Ok(m) => {
+                    println!(
+                        "klaw-store attach-cases OK (v{}, laws={}, cases={})",
+                        m.version, m.laws_count, m.cases_count
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("klaw-store attach-cases FAIL: {e}");
                     ExitCode::from(1)
                 }
             }

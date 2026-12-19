@@ -210,7 +210,7 @@ fn case_meta_fingerprint(meta_dir: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-fn case_meta_bytes(cases: &[StoredCaseMeta]) -> Result<Vec<u8>, String> {
+pub fn case_meta_bytes(cases: &[StoredCaseMeta]) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     for c in cases {
         serde_json::to_writer(&mut buf, c).map_err(|e| e.to_string())?;
@@ -2248,6 +2248,220 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn attach_cases_generation_bumps_version_and_keeps_artifacts() {
+        let root = std::env::temp_dir().join(format!("klaw_attach_cases_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::write(
+            build_out.join("state.json"),
+            "{\"sha256\":{\"PREC207120\":\"aa\"}}",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            "{\"law\":\"PREC207120\",\"law_name\":\"판례 2019도1503\",\"art\":200000000,\"para\":1,\"item\":0,\"sent\":0,\"idx\":0,\"mod\":\"DECL\",\"subj\":\"사람\",\"act\":\"적용\",\"text\":\"제외된다.\"}\n",
+        )
+        .unwrap();
+        let m1 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        assert_eq!(m1.cases_count, 0);
+        let cases = vec![StoredCaseMeta {
+            law_id: "PREC207120".into(),
+            case_no: "2019도1503".into(),
+            court: "대법원".into(),
+            decided_on: "20190411".into(),
+            ..Default::default()
+        }];
+        let bytes = case_meta_bytes(&cases).unwrap();
+        let m2 = crate::manifest::attach_cases_generation(&store_dir, &bytes, cases.len()).unwrap();
+        assert_eq!(m2.version, m1.version + 1);
+        assert_eq!(m2.cases_count, 1);
+        assert_eq!(m2.laws_count, m1.laws_count);
+        let (mv, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mv.cases_count, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attach_cases_rerun_is_idempotent_and_changed_meta_bumps() {
+        let root = std::env::temp_dir().join(format!("klaw_attach_idem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::write(
+            build_out.join("state.json"),
+            "{\"sha256\":{\"PREC207120\":\"aa\",\"PREC207121\":\"bb\"}}",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            "{\"law\":\"PREC207120\",\"law_name\":\"판례 2019도1503\",\"art\":200000000,\"para\":1,\"item\":0,\"sent\":0,\"idx\":0,\"mod\":\"DECL\",\"subj\":\"사람\",\"act\":\"적용\",\"text\":\"제외된다.\"}\n",
+        )
+        .unwrap();
+        let m1 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        let one = vec![StoredCaseMeta {
+            law_id: "PREC207120".into(),
+            case_no: "2019도1503".into(),
+            court: "대법원".into(),
+            ..Default::default()
+        }];
+        let one_bytes = case_meta_bytes(&one).unwrap();
+        let m2 =
+            crate::manifest::attach_cases_generation(&store_dir, &one_bytes, one.len()).unwrap();
+        assert_eq!(m2.version, m1.version + 1);
+        let listed = |dir: &Path| -> Vec<String> {
+            let mut v: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let before = listed(&store_dir);
+        // 같은 입력으로 다시 붙이면 새 세대·파일 없이 현재 매니페스트를 그대로 돌려준다.
+        let again =
+            crate::manifest::attach_cases_generation(&store_dir, &one_bytes, one.len()).unwrap();
+        assert_eq!(again.version, m2.version);
+        assert_eq!(again.cases_file, m2.cases_file);
+        assert_eq!(listed(&store_dir), before);
+        let (mv, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mv.version, m2.version);
+
+        // 내용이 바뀌면 새 세대를 만들고 두 건을 담는다.
+        let two = vec![
+            StoredCaseMeta {
+                law_id: "PREC207120".into(),
+                case_no: "2019도1503".into(),
+                ..Default::default()
+            },
+            StoredCaseMeta {
+                law_id: "PREC207121".into(),
+                case_no: "2019도1504".into(),
+                ..Default::default()
+            },
+        ];
+        let two_bytes = case_meta_bytes(&two).unwrap();
+        let m3 =
+            crate::manifest::attach_cases_generation(&store_dir, &two_bytes, two.len()).unwrap();
+        assert_eq!(m3.version, m2.version + 1);
+        assert_eq!(m3.cases_count, 2);
+        let cpath = store_dir.join(m3.cases_file.as_ref().unwrap());
+        assert_eq!(fs::read(&cpath).unwrap(), two_bytes);
+        let (mv3, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mv3.cases_count, 2);
+
+        // 이전 세대 파일은 남아 있고 CURRENT 를 되돌리면 그대로 검증된다.
+        assert!(store_dir.join("manifest.v1.json").is_file());
+        assert!(store_dir.join(m2.cases_file.as_ref().unwrap()).is_file());
+        fs::write(
+            store_dir.join("CURRENT"),
+            format!("manifest.v{}.json\n", m2.version),
+        )
+        .unwrap();
+        let (mv2, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mv2.version, m2.version);
+        assert_eq!(mv2.cases_count, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attach_cases_rejects_empty_meta_and_keeps_current() {
+        let root = std::env::temp_dir().join(format!("klaw_attach_empty_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::write(
+            build_out.join("state.json"),
+            "{\"sha256\":{\"PREC207120\":\"aa\"}}",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            "{\"law\":\"PREC207120\",\"law_name\":\"판례 2019도1503\",\"art\":200000000,\"para\":1,\"item\":0,\"sent\":0,\"idx\":0,\"mod\":\"DECL\",\"subj\":\"사람\",\"act\":\"적용\",\"text\":\"제외된다.\"}\n",
+        )
+        .unwrap();
+        let m1 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        // 판례 XML이 없는 디렉터리: 수집 결과 0건이면 오류로 드러내고 CURRENT 를 바꾸지 않는다.
+        let empty_dir = root.join("empty_prec");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let cases = collect_case_meta(&empty_dir).unwrap();
+        assert!(cases.is_empty());
+        let bytes = case_meta_bytes(&cases).unwrap();
+        let err = crate::manifest::attach_cases_generation(&store_dir, &bytes, cases.len())
+            .unwrap_err();
+        assert!(err.contains("0건"), "{err}");
+        assert_eq!(
+            fs::read_to_string(store_dir.join("CURRENT")).unwrap().trim(),
+            "manifest.v1.json"
+        );
+        let (mv, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mv.version, m1.version);
+        assert_eq!(mv.cases_count, 0);
+        assert!(mv.cases_file.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attach_cases_seal_verifies_fast_and_detects_cases_corruption() {
+        let root = std::env::temp_dir().join(format!("klaw_attach_seal_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::write(
+            build_out.join("state.json"),
+            "{\"sha256\":{\"PREC207120\":\"aa\"}}",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            "{\"law\":\"PREC207120\",\"law_name\":\"판례 2019도1503\",\"art\":200000000,\"para\":1,\"item\":0,\"sent\":0,\"idx\":0,\"mod\":\"DECL\",\"subj\":\"사람\",\"act\":\"적용\",\"text\":\"제외된다.\"}\n",
+        )
+        .unwrap();
+        ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        // CLI 와 같은 경로(스냅샷 판례 XML 수집 → 바이트 변환 → 붙이기)로 붙인다.
+        let prec = root.join("prec");
+        fs::create_dir_all(prec.join("body")).unwrap();
+        fs::write(
+            prec.join("body/207120.xml"),
+            "<PrecService><판례정보일련번호>207120</판례정보일련번호><사건번호>2019도1503</사건번호><법원명>대법원</법원명></PrecService>",
+        )
+        .unwrap();
+        let cases = collect_case_meta(&prec).unwrap();
+        assert_eq!(cases.len(), 1);
+        let bytes = case_meta_bytes(&cases).unwrap();
+        let m2 =
+            crate::manifest::attach_cases_generation(&store_dir, &bytes, cases.len()).unwrap();
+        // 붙인 세대의 검증 지문이 빠른 검증에서 그대로 통과해야 한다.
+        let (mf, _store, rep) = crate::manifest::open_store_backing_with_verify(
+            &store_dir,
+            crate::manifest::GraphBackingMode::View,
+            crate::manifest::StoreVerifyMode::Fast,
+        )
+        .unwrap();
+        assert_eq!(mf.version, m2.version);
+        assert_eq!(rep.effective, "seal");
+        // cases 파일 변조는 전체 검증과 빠른 검증 모두에서 거부되어야 한다.
+        let cf = store_dir.join(m2.cases_file.clone().unwrap());
+        let mut b = fs::read(&cf).unwrap();
+        let last = b.len() - 2;
+        b[last] ^= 0xff;
+        fs::write(&cf, &b).unwrap();
+        assert!(crate::manifest::verify_store(&store_dir).is_err());
+        assert!(crate::manifest::open_store_backing_with_verify(
+            &store_dir,
+            crate::manifest::GraphBackingMode::View,
+            crate::manifest::StoreVerifyMode::Fast,
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn collect_case_meta_reads_prec_xml_and_skips_others() {
         let root = std::env::temp_dir().join(format!("klaw_case_meta_{}", std::process::id()));
