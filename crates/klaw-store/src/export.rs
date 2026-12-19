@@ -535,18 +535,49 @@ fn write_staged_jsonl<T: Serialize>(
     })
 }
 
-/// 충돌 필드가 표·목록 구조를 깨지 않도록 개행을 공백으로 접고 `|`·백틱을 이스케이프한다.
+/// 충돌 필드가 표·목록 구조를 깨지 않도록 개행을 공백으로 접고 `\`·`|`·`*`·`[`·`]`·백틱을 이스케이프한다.
 fn escape_markdown_field(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
             '\n' | '\r' => out.push(' '),
+            '\\' => out.push_str("\\\\"),
             '|' => out.push_str("\\|"),
+            '*' => out.push_str("\\*"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
             '`' => out.push_str("\\`"),
             c => out.push(c),
         }
     }
     out
+}
+
+/// CommonMark 규칙에 맞게 내부 최장 백틱 연속 길이보다 긴 펜스로 감싸 인라인 코드 스팬을 생성한다.
+fn escape_markdown_code_span(s: &str) -> String {
+    let folded: String = s
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for ch in folded.chars() {
+        if ch == '`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    let pad = folded.starts_with('`')
+        || folded.ends_with('`')
+        || (folded.starts_with(' ') && folded.ends_with(' ') && folded.len() > 1);
+    if pad {
+        format!("{fence} {folded} {fence}")
+    } else {
+        format!("{fence}{folded}{fence}")
+    }
 }
 
 fn render_report_markdown(metrics: &StoreReportMetrics, conflicts: &[StoredConflict]) -> String {
@@ -594,12 +625,12 @@ fn render_report_markdown(metrics: &StoreReportMetrics, conflicts: &[StoredConfl
         for c in conflicts.iter().take(50) {
             let _ = writeln!(
                 &mut md,
-                "- **[{}] `{}`** `{}` ({}) ↔ `{}` ({}): {}",
+                "- **[{}] {}** {} ({}) ↔ {} ({}): {}",
                 escape_markdown_field(&c.grade),
-                escape_markdown_field(&c.conflict_kind),
-                escape_markdown_field(&c.law_a),
+                escape_markdown_code_span(&c.conflict_kind),
+                escape_markdown_code_span(&c.law_a),
                 escape_markdown_field(&c.art_a),
-                escape_markdown_field(&c.law_b),
+                escape_markdown_code_span(&c.law_b),
                 escape_markdown_field(&c.art_b),
                 escape_markdown_field(&c.summary)
             );
@@ -1482,6 +1513,22 @@ mod tests {
         assert!(md.contains("A\\|B"), "{md}");
         assert!(md.contains("줄1 줄2 \\| 표 깨짐"), "{md}");
         assert!(!md.contains("줄1\n줄2"), "{md}");
+
+        // 백슬래시+파이프, 강조·대괄호 메타문자, 백틱 코드 스팬 이스케이프 검증
+        let tricky = StoredConflict {
+            conflict_kind: "kind`x".into(),
+            grade: "A*B]".into(),
+            law_a: "`leading".into(),
+            art_a: "제1조".into(),
+            law_b: r"법\|률".into(),
+            art_b: "제2조".into(),
+            summary: "a\\|b *c* [d] `e`".into(),
+            lean_theorem: "fault_2".into(),
+        };
+        let md2 = render_report_markdown(&metrics, &[tricky]);
+        assert!(md2.contains("**[A\\*B\\]] ``kind`x``**"), "{md2}");
+        assert!(md2.contains("`` `leading ``"), "{md2}");
+        assert!(md2.contains("a\\\\\\|b \\*c\\* \\[d\\] \\`e\\`"), "{md2}");
 
         let (manifest, _graph) = verify_store(&store).unwrap();
         let lean = render_lean_export_module(&manifest, &[conflict], 600);
