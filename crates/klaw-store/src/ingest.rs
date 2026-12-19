@@ -118,11 +118,11 @@ pub fn collect_case_meta(meta_dir: &Path) -> Result<Vec<StoredCaseMeta>, String>
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("xml"))
         .collect();
     files.sort();
-    let mut by_id: BTreeMap<String, StoredCaseMeta> = BTreeMap::new();
-    for f in files {
-        let xml = fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+
+    fn read_one(f: &Path) -> Result<Option<StoredCaseMeta>, String> {
+        let xml = fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
         if !xml.contains("PrecService") && !xml.contains("판례정보일련번호") {
-            continue;
+            return Ok(None);
         }
         let serial = {
             let tag_serial = xml_tag_text(&xml, "판례정보일련번호");
@@ -137,11 +137,10 @@ pub fn collect_case_meta(meta_dir: &Path) -> Result<Vec<StoredCaseMeta>, String>
             }
         };
         if serial.is_empty() {
-            continue;
+            return Ok(None);
         }
-        let law_id = format!("PREC{serial}");
-        by_id.entry(law_id.clone()).or_insert_with(|| StoredCaseMeta {
-            law_id,
+        Ok(Some(StoredCaseMeta {
+            law_id: format!("PREC{serial}"),
             case_no: xml_tag_text(&xml, "사건번호"),
             case_name: xml_tag_text(&xml, "사건명"),
             court: xml_tag_text(&xml, "법원명"),
@@ -151,7 +150,43 @@ pub fn collect_case_meta(meta_dir: &Path) -> Result<Vec<StoredCaseMeta>, String>
             holding: xml_tag_text(&xml, "판시사항"),
             cited_statutes: xml_tag_text(&xml, "참조조문"),
             cited_cases: xml_tag_text(&xml, "참조판례"),
-        });
+        }))
+    }
+
+    // 실코퍼스는 XML이 16만 개 이상이라 순차 읽기가 동기화를 지배한다.
+    // 청크 병렬로 읽되 병합 순서는 파일 정렬 순서를 유지해 결정적이다.
+    let jobs = std::env::var("KLAW_INGEST_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8)
+        .clamp(1, 32);
+    let chunk = files.len().div_ceil(jobs).max(1);
+    let chunks: Vec<&[PathBuf]> = files.chunks(chunk).collect();
+    let results: Vec<Result<Vec<StoredCaseMeta>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|c| {
+                scope.spawn(move || {
+                    let mut out = Vec::new();
+                    for f in *c {
+                        if let Some(m) = read_one(f)? {
+                            out.push(m);
+                        }
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("판례 메타 수집 스레드 패닉".to_string())))
+            .collect()
+    });
+    let mut by_id: BTreeMap<String, StoredCaseMeta> = BTreeMap::new();
+    for r in results {
+        for m in r? {
+            by_id.entry(m.law_id.clone()).or_insert(m);
+        }
     }
     Ok(by_id.into_values().collect())
 }
@@ -2233,6 +2268,57 @@ mod tests {
         assert_eq!(cases[0].decided_on, "20190411");
         assert_eq!(cases[0].holding, "주·정차된 차만 손괴한 경우\n제외된다");
         assert_eq!(cases[0].cited_cases, "");
+    }
+
+    #[test]
+    fn collect_case_meta_parallel_keeps_sorted_order_and_first_duplicate() {
+        let root = std::env::temp_dir().join(format!("klaw_case_meta_par_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("prec");
+        fs::create_dir_all(&dir).unwrap();
+        // 기본 작업 수(8)보다 많은 파일이라 여러 청크로 나뉜다.
+        for i in 1..=20 {
+            let (serial, case_no) = match i {
+                4 => ("900".to_string(), "먼저".to_string()),
+                18 => ("900".to_string(), "나중".to_string()),
+                _ => (format!("{i:03}"), format!("사건{i}")),
+            };
+            fs::write(
+                dir.join(format!("{i:04}.xml")),
+                format!(
+                    "<PrecService><판례정보일련번호>{serial}</판례정보일련번호><사건번호>{case_no}</사건번호></PrecService>"
+                ),
+            )
+            .unwrap();
+        }
+        let first = collect_case_meta(&dir).unwrap();
+        assert_eq!(first.len(), 19, "중복 일련번호는 한 건으로 합쳐져야 한다");
+        let ids: Vec<&str> = first.iter().map(|c| c.law_id.as_str()).collect();
+        let mut sorted_ids = ids.clone();
+        sorted_ids.sort();
+        assert_eq!(ids, sorted_ids, "결과는 law_id 오름차순이어야 한다");
+        let dup = first.iter().find(|c| c.law_id == "PREC900").unwrap();
+        assert_eq!(
+            dup.case_no, "먼저",
+            "같은 law_id는 파일 정렬 순서로 먼저 읽은 것을 유지한다"
+        );
+        let again = collect_case_meta(&dir).unwrap();
+        assert_eq!(first, again, "청크 병렬 수집 결과는 결정적이어야 한다");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_case_meta_reports_unreadable_xml_error() {
+        let root = std::env::temp_dir().join(format!("klaw_case_meta_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("prec");
+        fs::create_dir_all(dir.join("bad.xml")).unwrap();
+        let err = collect_case_meta(&dir).unwrap_err();
+        assert!(
+            err.contains("bad.xml"),
+            "읽기 실패는 조용히 건너뛰지 않고 오류로 전파한다: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
         fn write_shard_fixture(root: &Path) {
