@@ -2654,7 +2654,11 @@ mod tests {
                         no: klaw_xml::py::Int::Small(2000),
                         text: "2. 살아있음".into(),
                         deleted: false,
-                        subs: vec![],
+                        subs: vec![klaw_xml::Sub {
+                            no: klaw_xml::py::Int::Small(1),
+                            text: "가. 삭제 <2021. 1. 1.>".into(),
+                            deleted: true,
+                        }],
                     },
                 ],
             }],
@@ -2671,5 +2675,6 @@ mod tests {
         assert_eq!(items[0]["subs"][0].get("deleted"), Some(&json!(true)));
         assert!(items[0]["subs"][1].get("deleted").is_none());
         assert!(items[1].get("deleted").is_none());
+        assert_eq!(items[1]["subs"][0].get("deleted"), Some(&json!(true)));
     }
 }
