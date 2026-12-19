@@ -84,9 +84,20 @@ fn copy_abrv_catalog(src: &str, store_dir: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn cache_sig_json() -> String {
+    let h = env!("KLAW_STORE_INGEST_SRC_HASH");
+    format!(
+        "{{\"bin\":\"klaw-store\",\"schema\":1,\"code_sem_hash\":\"{h}\",\"sub_hashes\":{{\"ingest\":\"{h}\"}}}}"
+    )
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--cache-sig") => {
+            println!("{}", cache_sig_json());
+            return ExitCode::SUCCESS;
+        }
         Some("verify") => {
             let store_opt = if args.len() == 2 && !args[1].starts_with('-') {
                 Some(args[1].as_str())
@@ -470,5 +481,17 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn inv10_cache_sig_json_schema_and_ingest_hash() {
+        let raw = cache_sig_json();
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        assert_eq!(v["bin"], "klaw-store");
+        assert_eq!(v["schema"], 1);
+        let h = v["code_sem_hash"].as_str().expect("code_sem_hash str");
+        assert!(h.starts_with("KLW_INGEST_SRC_"), "unexpected prefix: {h}");
+        assert_eq!(v["sub_hashes"]["ingest"].as_str(), Some(h));
+        assert_eq!(h, env!("KLAW_STORE_INGEST_SRC_HASH"));
     }
 }
