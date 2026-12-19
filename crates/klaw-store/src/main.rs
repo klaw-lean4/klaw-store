@@ -2,6 +2,7 @@
 //! - `klaw-store verify [--store] <STORE_DIR>`
 //! - `klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND]`
 
+use klaw_store::export::{export_lean, export_report};
 use klaw_store::ingest::{ingest_build_dir_with_options, merge_sub_stores};
 use klaw_store::manifest::verify_store;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]"
+        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]\n  klaw-store export-report --store <STORE_DIR> --out <OUT_DIR>\n  klaw-store export-lean --store <STORE_DIR> --out <OUT_DIR>"
     );
 }
 
@@ -261,6 +262,79 @@ fn main() -> ExitCode {
                 Err(e) => {
                     eprintln!("klaw-store merge FAIL: {e}");
                     ExitCode::from(1)
+                }
+            }
+        }
+        Some(sub @ ("export-report" | "export-lean")) => {
+            let mut store_dir: Option<String> = None;
+            let mut out_dir: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--store" if i + 1 < args.len() => {
+                        if store_dir.is_some() {
+                            eprintln!("중복 인자: --store");
+                            usage();
+                            return ExitCode::from(2);
+                        }
+                        store_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--out" if i + 1 < args.len() => {
+                        if out_dir.is_some() {
+                            eprintln!("중복 인자: --out");
+                            usage();
+                            return ExitCode::from(2);
+                        }
+                        out_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("알 수 없는 인자: {other}");
+                        usage();
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(sdir), Some(odir)) = (store_dir, out_dir) else {
+                usage();
+                return ExitCode::from(2);
+            };
+            if sub == "export-report" {
+                match export_report(Path::new(&sdir), Path::new(&odir)) {
+                    Ok(b) => {
+                        println!(
+                            "klaw-store export-report OK (v{}, snap={}, files={})",
+                            b.store_version,
+                            b.snap_date,
+                            b.files.len()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("klaw-store export-report FAIL: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                match export_lean(Path::new(&sdir), Path::new(&odir)) {
+                    Ok(m) => {
+                        println!(
+                            "klaw-store export-lean OK (v{}, snap={}, laws={}, arts={}, edges={}, norms={}, conflicts={})",
+                            m.store_version,
+                            m.snap_date,
+                            m.laws_count,
+                            m.arts_count,
+                            m.edges_count,
+                            m.norms_count,
+                            m.conflicts_count
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("klaw-store export-lean FAIL: {e}");
+                        ExitCode::from(1)
+                    }
                 }
             }
         }
