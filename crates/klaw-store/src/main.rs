@@ -95,6 +95,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--cache-sig") => {
+            if args.len() != 1 {
+                usage();
+                return ExitCode::from(2);
+            }
             println!("{}", cache_sig_json());
             return ExitCode::SUCCESS;
         }
@@ -581,7 +585,23 @@ mod tests {
         let h_tok1 = run_sig(&tmp).unwrap();
         std::fs::write(tmp.join("src/ingest.rs"), "pub fn f(a: bool, b: bool) -> bool { a & &b }\n").unwrap();
         let h_tok2 = run_sig(&tmp).unwrap();
-        let _ = std::fs::remove_dir_all(&tmp);
         assert_ne!(h_tok1, h_tok2, "`&&` vs `& &` must produce distinct hashes");
+
+        // 음성 대조 (INV-10): 주석·공백·#[cfg(test)] 내부 수정 및 TOML 주석 수정은 해시 불변이어야 함
+        std::fs::write(
+            tmp.join("src/search_idx.rs"),
+            "// comment 1\npub fn idx(x: char) -> bool { x == '\"' }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(1, 1); } }\n",
+        )
+        .unwrap();
+        let h_cos1 = run_sig(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("src/search_idx.rs"),
+            "/* block comment */\npub   fn   idx ( x : char ) -> bool { x == '\"' }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(2, 2); } }\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "# toml comment\n[package]\nname=\"klaw-store\"\nversion=\"0.1.0\"\n").unwrap();
+        let h_cos2 = run_sig(&tmp).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(h_cos1, h_cos2, "comment/ws/cfg(test)/TOML-comment changes must preserve ingest hash");
     }
 }
