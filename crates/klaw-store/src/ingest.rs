@@ -524,6 +524,219 @@ fn is_annex_doc_self_fault(v: &Value) -> bool {
         && val_str(v.get("law_name")).ends_with("별표·서식")
 }
 
+const INGEST_SRC_HASH: &str = env!("KLAW_STORE_INGEST_SRC_HASH");
+
+#[cfg(test)]
+thread_local! {
+    static SEM_FILE_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn is_lower_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn try_verified_manifest_meta(
+    manifest_path: &Path,
+    disk_fnames: &[String],
+    is_shard: bool,
+) -> Result<(String, u64, u64, u64), String> {
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("매니페스트 읽기 실패: {e}"))?;
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() < 2 {
+        return Err(format!("매니페스트 행 수 부족 ({}행)", lines.len()));
+    }
+    let (entry_lines, footer_line) = (&lines[..lines.len() - 1], lines[lines.len() - 1]);
+    if entry_lines.len() != disk_fnames.len() {
+        return Err(format!(
+            "디스크 파일 수({})와 매니페스트 항목 수({}) 불일치",
+            disk_fnames.len(),
+            entry_lines.len()
+        ));
+    }
+
+    let mut merkle = Sha256::new();
+    merkle.update(if is_shard {
+        b"klaw-shards-manifest-v1\n".as_slice()
+    } else {
+        b"klaw-sem-manifest-v1\n".as_slice()
+    });
+
+    let mut sum_rows = 0u64;
+    let mut sum_bytes = 0u64;
+    for (idx, &line) in entry_lines.iter().enumerate() {
+        let v: Value = serde_json::from_str(line)
+            .map_err(|e| format!("{}행 JSON 파싱 실패: {e}", idx + 1))?;
+        let (key_id, expected_fname, sha) = if is_shard {
+            let sf = v
+                .get("shard_file")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{}행 shard_file 누락", idx + 1))?;
+            let sh = v
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{}행 sha256 누락", idx + 1))?;
+            (sf, sf.to_string(), sh)
+        } else {
+            let lid = v
+                .get("law_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{}행 law_id 누락", idx + 1))?;
+            let sh = v
+                .get("sem_sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{}행 sem_sha256 누락", idx + 1))?;
+            (lid, format!("{lid}.jsonl"), sh)
+        };
+        if !is_lower_hex64(sha) {
+            return Err(format!("{}행 해시 형식 오류 ({expected_fname})", idx + 1));
+        }
+        if disk_fnames[idx] != expected_fname {
+            return Err(format!(
+                "{}행 파일 집합 불일치 (디스크={}, 매니페스트={expected_fname})",
+                idx + 1,
+                disk_fnames[idx]
+            ));
+        }
+        let rows = v
+            .get("rows")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{}행 rows 누락", idx + 1))?;
+        let byte_len = v
+            .get("byte_len")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{}행 byte_len 누락", idx + 1))?;
+        sum_rows = sum_rows
+            .checked_add(rows)
+            .ok_or_else(|| "rows 합산 오버플로".to_string())?;
+        sum_bytes = sum_bytes
+            .checked_add(byte_len)
+            .ok_or_else(|| "byte_len 합산 오버플로".to_string())?;
+        merkle.update(key_id.as_bytes());
+        merkle.update(b"\t");
+        merkle.update(sha.as_bytes());
+        merkle.update(b"\t");
+        merkle.update(rows.to_string().as_bytes());
+        merkle.update(b"\t");
+        merkle.update(byte_len.to_string().as_bytes());
+        merkle.update(b"\n");
+    }
+
+    let footer: Value = serde_json::from_str(footer_line)
+        .map_err(|e| format!("푸터 JSON 파싱 실패: {e}"))?;
+    let root = footer
+        .get("_merkle_root")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "푸터 _merkle_root 누락".to_string())?;
+    let count = footer
+        .get("count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "푸터 count 누락".to_string())?;
+    let total_rows = footer
+        .get("total_rows")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "푸터 total_rows 누락".to_string())?;
+    let total_bytes = footer
+        .get("total_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "푸터 total_bytes 누락".to_string())?;
+    if !is_lower_hex64(root)
+        || count == 0
+        || count != entry_lines.len() as u64
+        || total_rows != sum_rows
+        || total_bytes != sum_bytes
+    {
+        return Err(format!(
+            "푸터 집계 불일치 (count={count}/{}, rows={total_rows}/{sum_rows}, bytes={total_bytes}/{sum_bytes})",
+            entry_lines.len()
+        ));
+    }
+    let digest = merkle.finalize();
+    let mut computed_root = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut computed_root, "{b:02x}");
+    }
+    if computed_root != root {
+        return Err("머클 루트 해시 불일치".to_string());
+    }
+    Ok((computed_root, count, total_rows, total_bytes))
+}
+
+/// _manifest.jsonl 의 모든 항목·머클 루트·디스크 파일 집합 대조를 통과하면 개별 파일 열람 없이
+/// 검증된 머클 루트 지문을 반영하고, 불일치·손상 시 사유를 기록한 뒤 전수 내용 SHA-256 으로 안전 폴백한다 (#18).
+fn hash_dir_with_manifest_or_fallback(
+    outer: &mut Sha256,
+    label_prefix: &str,
+    dir: &Path,
+    is_shard: bool,
+) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut disk_entries: Vec<(String, PathBuf)> = Vec::new();
+    let rd = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for ent_res in rd {
+        let ent = ent_res.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let os_name = ent.file_name();
+        let fname = os_name
+            .to_str()
+            .ok_or_else(|| format!("비UTF-8 파일명 거부: {}", ent.path().display()))?
+            .to_string();
+        let p = ent.path();
+        if !p.is_file() || !fname.ends_with(".jsonl") {
+            continue;
+        }
+        let keep = if is_shard {
+            fname.starts_with("norm-")
+                || fname.starts_with("qty-")
+                || fname.starts_with("def-")
+                || fname.starts_with("dl-")
+        } else {
+            !fname.starts_with('_')
+        };
+        if keep {
+            disk_entries.push((fname, p));
+        }
+    }
+    disk_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if disk_entries.is_empty() {
+        return Ok(());
+    }
+
+    let manifest_path = dir.join("_manifest.jsonl");
+    if manifest_path.is_file() {
+        let disk_fnames: Vec<String> = disk_entries.iter().map(|(n, _)| n.clone()).collect();
+        match try_verified_manifest_meta(&manifest_path, &disk_fnames, is_shard) {
+            Ok((root, count, total_rows, total_bytes)) => {
+                outer.update(label_prefix.as_bytes());
+                outer.update(b":verified_manifest\0");
+                outer.update(count.to_le_bytes());
+                outer.update(total_rows.to_le_bytes());
+                outer.update(total_bytes.to_le_bytes());
+                outer.update(root.as_bytes());
+                outer.update(b"\0");
+                return Ok(());
+            }
+            Err(reason) => {
+                eprintln!(
+                    "[주의] klaw-store: 매니페스트 검증 실패로 전수 SHA-256 해싱으로 폴백합니다 ({}): {reason}",
+                    manifest_path.display()
+                );
+            }
+        }
+    }
+
+    for (fname, fp) in disk_entries {
+        #[cfg(test)]
+        if !is_shard {
+            SEM_FILE_OPENS.with(|c| c.set(c.get() + 1));
+        }
+        hash_file_into(outer, &format!("{label_prefix}:{fname}"), &fp)?;
+    }
+    Ok(())
+}
+
 /// `ingest_build_dir` 입력 파일들의 내용 해시(`sha256`)와 기준일(`snap_date`)을 결합해 결정적 지문을 계산한다.
 fn compute_ingest_fingerprint(
     build_out: &Path,
@@ -532,7 +745,8 @@ fn compute_ingest_fingerprint(
     case_meta_dir: Option<&Path>,
 ) -> Result<String, String> {
     let mut h = Sha256::new();
-    h.update(b"KLW_INGEST_FP_V4\0"); // V4: #935 별표 문서 자기 인용 결함 + #945 검증 불가 오탐 잔여분 적재 제외
+    h.update(INGEST_SRC_HASH.as_bytes());
+    h.update(b"\0");
     h.update(snap_date.as_bytes());
     h.update(b"\0");
 
@@ -588,50 +802,8 @@ fn compute_ingest_fingerprint(
         }
     }
 
-    let shards_dir = build_out.join("shards");
-    if shards_dir.is_dir() {
-        let mut sfiles: Vec<PathBuf> = fs::read_dir(&shards_dir)
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
-            .collect();
-        sfiles.sort();
-        for sf in sfiles {
-            let fname = sf.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if fname.starts_with("norm-")
-                || fname.starts_with("qty-")
-                || fname.starts_with("def-")
-                || fname.starts_with("dl-")
-            {
-                hash_file_into(&mut h, &format!("shard:{fname}"), &sf)?;
-            }
-        }
-    }
-
-    let sem_dir = build_out.join("sem");
-    if sem_dir.is_dir() {
-        let mut sem_files: Vec<PathBuf> = fs::read_dir(&sem_dir)
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
-                let is_jsonl = p.extension().and_then(|s| s.to_str()) == Some("jsonl");
-                let not_underscore = !e.file_name().to_str().unwrap_or("").starts_with('_');
-                if is_file && is_jsonl && not_underscore {
-                    Some(p)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        sem_files.sort();
-        for sp in sem_files {
-            let fname = sp.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            hash_file_into(&mut h, &format!("sem:{fname}"), &sp)?;
-        }
-    }
+    hash_dir_with_manifest_or_fallback(&mut h, "shard", &build_out.join("shards"), true)?;
+    hash_dir_with_manifest_or_fallback(&mut h, "sem", &build_out.join("sem"), false)?;
 
     // 판례 메타 입력이 바뀌면(또는 새로 붙으면) 재적재해야 한다(#922).
     if let Some(meta_dir) = case_meta_dir {
@@ -741,13 +913,15 @@ fn compute_ingest_fingerprint_roots(
     kind_override: Option<&str>,
 ) -> Result<String, String> {
     let mut h = Sha256::new();
-    h.update(b"KLW_INGEST_FP_V4\0"); // V4: #935 별표 문서 자기 인용 결함 + #945 검증 불가 오탐 잔여분 적재 제외
+    h.update(INGEST_SRC_HASH.as_bytes());
+    h.update(b"\0");
     h.update(snap_date.as_bytes());
     h.update(b"\0");
     h.update(kind_override.unwrap_or("").as_bytes());
     h.update(b"\0");
-    for root in roots {
+    for (ridx, root) in roots.iter().enumerate() {
         let rname = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let rlabel = format!("{ridx}:{rname}");
         for rel in [
             "state.json",
             "summary.json",
@@ -764,34 +938,16 @@ fn compute_ingest_fingerprint_roots(
         ] {
             let p = root.join(rel);
             if p.is_file() {
-                if rel == "state.json" || rel == "summary.json" || rel == "laws_manifest.jsonl" {
-                    hash_file_into(&mut h, &format!("{rname}:{rel}"), &p)?;
-                } else {
-                    let len = fs::metadata(&p).map_err(|e| e.to_string())?.len();
-                    h.update(format!("{rname}:{rel}:{len}\0").as_bytes());
-                }
+                hash_file_into(&mut h, &format!("{rlabel}:{rel}"), &p)?;
             }
         }
         for sub in ["shards", "sem"] {
-            let dir = root.join(sub);
-            if dir.is_dir() {
-                let mut entries: Vec<(String, u64)> = fs::read_dir(&dir)
-                    .map_err(|e| e.to_string())?
-                    .flatten()
-                    .filter_map(|e| {
-                        let name = e.file_name().to_string_lossy().into_owned();
-                        if !name.ends_with(".jsonl") {
-                            return None;
-                        }
-                        let len = e.metadata().map(|m| m.len()).unwrap_or(0);
-                        Some((name, len))
-                    })
-                    .collect();
-                entries.sort();
-                for (name, len) in entries {
-                    h.update(format!("{rname}:{sub}:{name}:{len}\0").as_bytes());
-                }
-            }
+            hash_dir_with_manifest_or_fallback(
+                &mut h,
+                &format!("{rlabel}:{sub}"),
+                &root.join(sub),
+                sub == "shards",
+            )?;
         }
     }
     let d = h.finalize();
@@ -2968,5 +3124,158 @@ mod tests {
         // 다른 종류는 건드리지 않는다.
         let v: Value = serde_json::json!({"kind": "danglingArticle", "msg": "제1조는 없다"});
         assert!(!is_unverifiable_finding("fault", &v));
+    }
+
+    #[test]
+    fn inv10_ingest_src_hash_is_auto_generated() {
+        assert!(INGEST_SRC_HASH.starts_with("KLW_INGEST_SRC_"));
+        assert_eq!(INGEST_SRC_HASH.len(), "KLW_INGEST_SRC_".len() + 32);
+        assert_ne!(INGEST_SRC_HASH, "KLW_INGEST_FP_V4");
+    }
+
+    fn write_valid_sem_manifest_for_test(sem_dir: &Path, items: &[(&str, &str, u64, u64)]) {
+        let mut m = Sha256::new();
+        m.update(b"klaw-sem-manifest-v1\n");
+        let mut body = String::new();
+        let mut sum_r = 0u64;
+        let mut sum_b = 0u64;
+        for &(lid, sha, rows, blen) in items {
+            sum_r += rows;
+            sum_b += blen;
+            m.update(format!("{lid}\t{sha}\t{rows}\t{blen}\n").as_bytes());
+            body.push_str(&format!(
+                "{{\"law_id\":\"{lid}\",\"sem_sha256\":\"{sha}\",\"rows\":{rows},\"byte_len\":{blen}}}\n"
+            ));
+        }
+        let d = m.finalize();
+        let mut root = String::with_capacity(64);
+        for b in d {
+            use std::fmt::Write as _;
+            let _ = write!(&mut root, "{b:02x}");
+        }
+        body.push_str(&format!(
+            "{{\"_merkle_root\":\"{root}\",\"count\":{},\"total_rows\":{sum_r},\"total_bytes\":{sum_b}}}\n",
+            items.len()
+        ));
+        fs::write(sem_dir.join("_manifest.jsonl"), body).unwrap();
+    }
+
+    #[test]
+    fn inv10_negative_manifest_fingerprint_opens_zero_sem_files() {
+        let d = std::env::temp_dir().join(format!("klaw_store_fp_neg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let sem = d.join("sem");
+        let shards = d.join("shards");
+        fs::create_dir_all(&sem).unwrap();
+        fs::create_dir_all(&shards).unwrap();
+        let content = "{\"_meta\":true}\n{\"txt\":\"abc\"}\n";
+        fs::write(sem.join("000100.jsonl"), content).unwrap();
+        let sha = "a".repeat(64);
+        write_valid_sem_manifest_for_test(&sem, &[("000100", &sha, 1, content.len() as u64)]);
+
+        SEM_FILE_OPENS.with(|c| c.set(0));
+        let fp1 = compute_ingest_fingerprint(&d, &d, "2026-12-19", None).unwrap();
+        let fp2 = compute_ingest_fingerprint(&d, &d, "2026-12-19", None).unwrap();
+        assert_eq!(fp1, fp2);
+        assert_eq!(SEM_FILE_OPENS.with(|c| c.get()), 0);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn inv10_positive_same_byte_len_edit_detected_in_manifest_and_multi_root_fallback() {
+        let d = std::env::temp_dir().join(format!("klaw_store_fp_pos_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let root_a = d.join("p01");
+        let sem = root_a.join("sem");
+        fs::create_dir_all(&sem).unwrap();
+        let law_file = sem.join("000100.jsonl");
+        fs::write(&law_file, "{\"_meta\":true}\n{\"kind\":\"OBL\"}\n").unwrap();
+        fs::write(root_a.join("typing.jsonl"), "{\"t\":\"AAA\"}\n").unwrap();
+
+        let fp_fb_1 = compute_ingest_fingerprint_roots(&[root_a.clone()], "2026-12-19", None).unwrap();
+        fs::write(&law_file, "{\"_meta\":true}\n{\"kind\":\"PRO\"}\n").unwrap();
+        let fp_fb_2 = compute_ingest_fingerprint_roots(&[root_a.clone()], "2026-12-19", None).unwrap();
+        assert_ne!(fp_fb_1, fp_fb_2, "다중 루트 폴백에서 동일 바이트 길이 내용 변경을 놓치면 안 된다");
+
+        // 루트 직속 typing.jsonl 동일 바이트 길이 수정도 내용 해시로 탐지되어야 함
+        fs::write(root_a.join("typing.jsonl"), "{\"t\":\"BBB\"}\n").unwrap();
+        let fp_fb_3 = compute_ingest_fingerprint_roots(&[root_a.clone()], "2026-12-19", None).unwrap();
+        assert_ne!(fp_fb_2, fp_fb_3, "다중 루트 직속 typing.jsonl 동일 길이 변경도 탐지되어야 한다");
+
+        write_valid_sem_manifest_for_test(&sem, &[("000100", &"1".repeat(64), 1, 31)]);
+        SEM_FILE_OPENS.with(|c| c.set(0));
+        let fp_m_1 = compute_ingest_fingerprint_roots(&[root_a.clone()], "2026-12-19", None).unwrap();
+        assert_eq!(SEM_FILE_OPENS.with(|c| c.get()), 0);
+        write_valid_sem_manifest_for_test(&sem, &[("000100", &"2".repeat(64), 1, 31)]);
+        let fp_m_2 = compute_ingest_fingerprint_roots(&[root_a], "2026-12-19", None).unwrap();
+        assert_ne!(fp_m_1, fp_m_2, "매니페스트 머클 루트 변경 시 지문이 바뀌어야 한다");
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stage0_repro_stale_or_corrupt_manifest_must_not_silently_bypass_files() {
+        let d = std::env::temp_dir().join(format!("klaw_store_stage0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let sem = d.join("sem");
+        fs::create_dir_all(&sem).unwrap();
+        fs::write(sem.join("000100.jsonl"), "{\"_meta\":true}\n{\"txt\":\"abc\"}\n").unwrap();
+
+        // 반례 1: 앞줄이 깨진 쓰레기이고 마지막 줄만 `_merkle_root` 인 손상 매니페스트를 유효로 믿으면 안 됨
+        fs::write(
+            sem.join("_manifest.jsonl"),
+            "NOT_VALID_JSON_ENTRY\n{\"_merkle_root\":\"fake_root\"}\n",
+        )
+        .unwrap();
+        SEM_FILE_OPENS.with(|c| c.set(0));
+        let res = compute_ingest_fingerprint(&d, &d, "2026-12-19", None);
+        let opens = SEM_FILE_OPENS.with(|c| c.get());
+        assert!(
+            res.is_err() || opens > 0,
+            "corrupt _manifest.jsonl must either error or fall back to hashing sem/*.jsonl (opens={opens})"
+        );
+
+        // 반례 2: 정상 검증된 _manifest.jsonl(count=1)이 있던 상태에서 디스크에 sem/000200.jsonl 이 추가되거나 삭제되면
+        // 낡은 매니페스트를 무검증 신뢰하지 않고 폴백해 지문이 바뀌어야 함
+        write_valid_sem_manifest_for_test(&sem, &[("000100", &"a".repeat(64), 1, 30)]);
+        SEM_FILE_OPENS.with(|c| c.set(0));
+        let fp_before = compute_ingest_fingerprint(&d, &d, "2026-12-19", None).unwrap();
+        assert_eq!(SEM_FILE_OPENS.with(|c| c.get()), 0, "valid 1-file manifest must fast-path");
+        fs::write(sem.join("000200.jsonl"), "{\"_meta\":true}\n{\"txt\":\"new_law\"}\n").unwrap();
+        let fp_after = compute_ingest_fingerprint(&d, &d, "2026-12-19", None).unwrap();
+        assert!(SEM_FILE_OPENS.with(|c| c.get()) >= 2, "stale manifest must fall back to hashing all sem files");
+        let _ = fs::remove_dir_all(&d);
+        assert_ne!(
+            fp_before, fp_after,
+            "adding sem/000200.jsonl under a stale _manifest.jsonl must change fingerprint"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inv10_fallback_hashes_symlinked_sem_and_shard_targets() {
+        let d = std::env::temp_dir().join(format!("klaw_store_sym_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let real_dir = d.join("real");
+        let build_dir = d.join("build");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(build_dir.join("sem")).unwrap();
+        fs::create_dir_all(build_dir.join("shards")).unwrap();
+        let real_sem = real_dir.join("000100.jsonl");
+        let real_shard = real_dir.join("norm-00.jsonl");
+        fs::write(&real_sem, "{\"_meta\":true}\n{\"k\":\"AAA\"}\n").unwrap();
+        fs::write(&real_shard, "{\"law\":\"000100\",\"k\":\"111\"}\n").unwrap();
+        std::os::unix::fs::symlink(&real_sem, build_dir.join("sem/000100.jsonl")).unwrap();
+        std::os::unix::fs::symlink(&real_shard, build_dir.join("shards/norm-00.jsonl")).unwrap();
+
+        let fp1 = compute_ingest_fingerprint_roots(&[build_dir.clone()], "2026-12-19", None).unwrap();
+        fs::write(&real_sem, "{\"_meta\":true}\n{\"k\":\"BBB\"}\n").unwrap();
+        let fp2 = compute_ingest_fingerprint_roots(&[build_dir.clone()], "2026-12-19", None).unwrap();
+        fs::write(&real_shard, "{\"law\":\"000100\",\"k\":\"222\"}\n").unwrap();
+        let fp3 = compute_ingest_fingerprint_roots(&[build_dir], "2026-12-19", None).unwrap();
+        let _ = fs::remove_dir_all(&d);
+        assert_ne!(fp1, fp2, "same-length edit through symlinked sem/*.jsonl must change fingerprint");
+        assert_ne!(fp2, fp3, "same-length edit through symlinked shards/*.jsonl must change fingerprint");
     }
 }
