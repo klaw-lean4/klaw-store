@@ -208,10 +208,20 @@ fn main() -> ExitCode {
             while i < args.len() {
                 match args[i].as_str() {
                     "--store" if i + 1 < args.len() => {
+                        if store_dir.is_some() {
+                            eprintln!("중복 인자: --store");
+                            usage();
+                            return ExitCode::from(2);
+                        }
                         store_dir = Some(args[i + 1].clone());
                         i += 2;
                     }
                     "--case-meta-dir" if i + 1 < args.len() => {
+                        if case_meta_dir.is_some() {
+                            eprintln!("중복 인자: --case-meta-dir");
+                            usage();
+                            return ExitCode::from(2);
+                        }
                         case_meta_dir = Some(args[i + 1].clone());
                         i += 2;
                     }
@@ -226,6 +236,11 @@ fn main() -> ExitCode {
                 usage();
                 return ExitCode::from(2);
             };
+            if sdir.trim().is_empty() || meta.trim().is_empty() {
+                eprintln!("빈 경로 인자는 허용되지 않습니다");
+                usage();
+                return ExitCode::from(2);
+            }
             let run = collect_case_meta(Path::new(&meta)).and_then(|cases| {
                 let bytes = case_meta_bytes(&cases)?;
                 attach_cases_generation(Path::new(&sdir), &bytes, cases.len())

@@ -187,16 +187,18 @@ pub fn attach_cases_generation(
     cases_count: usize,
 ) -> Result<StoreManifest, String> {
     let cur = load_current_manifest(store_dir)?;
-    if cases_count == 0 {
+    if cases_count == 0 || cases_bytes.is_empty() {
         return Err("붙일 판례 메타데이터가 0건입니다 (판례 XML 디렉터리 확인)".into());
     }
     let cases_sha256 = sha256_bytes(cases_bytes);
     if cur.cases_count == cases_count
         && cur.cases_sha256.as_deref() == Some(cases_sha256.as_str())
-        && cur
-            .cases_file
-            .as_deref()
-            .is_some_and(|f| validate_rel_filename(f).is_ok() && store_dir.join(f).is_file())
+        && cur.cases_file.as_deref().is_some_and(|f| {
+            validate_rel_filename(f).is_ok()
+                && fs::read(store_dir.join(f))
+                    .ok()
+                    .is_some_and(|disk| disk == cases_bytes)
+        })
     {
         return Ok(cur);
     }

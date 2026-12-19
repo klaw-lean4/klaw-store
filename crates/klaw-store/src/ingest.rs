@@ -111,12 +111,18 @@ fn xml_tag_text(xml: &str, tag: &str) -> String {
 pub fn collect_case_meta(meta_dir: &Path) -> Result<Vec<StoredCaseMeta>, String> {
     let body_dir = meta_dir.join("body");
     let scan_dir = if body_dir.is_dir() { body_dir } else { meta_dir.to_path_buf() };
-    let mut files: Vec<PathBuf> = fs::read_dir(&scan_dir)
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&scan_dir)
         .map_err(|e| format!("판례 메타 디렉터리 읽기 실패 {}: {e}", scan_dir.display()))?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("xml"))
-        .collect();
+    {
+        let entry = entry.map_err(|e| {
+            format!("판례 메타 디렉터리 항목 읽기 실패 {}: {e}", scan_dir.display())
+        })?;
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("xml") {
+            files.push(p);
+        }
+    }
     files.sort();
 
     fn read_one(f: &Path) -> Result<Option<StoredCaseMeta>, String> {
@@ -2365,6 +2371,17 @@ mod tests {
         let (mv2, _) = crate::manifest::verify_store(&store_dir).unwrap();
         assert_eq!(mv2.version, m2.version);
         assert_eq!(mv2.cases_count, 1);
+
+        // 디스크의 cases 파일이 변조됐으면 매니페스트 해시만 믿고 무동작(no-op)으로
+        // 넘기지 않고 새 세대로 복구해야 한다(INV-03/INV-10).
+        let corrupted = store_dir.join(m2.cases_file.as_ref().unwrap());
+        fs::write(&corrupted, b"corrupted\n").unwrap();
+        let repaired =
+            crate::manifest::attach_cases_generation(&store_dir, &one_bytes, one.len()).unwrap();
+        assert!(repaired.version > m2.version);
+        let (mvr, _) = crate::manifest::verify_store(&store_dir).unwrap();
+        assert_eq!(mvr.version, repaired.version);
+        assert_eq!(mvr.cases_count, 1);
         let _ = fs::remove_dir_all(&root);
     }
 
