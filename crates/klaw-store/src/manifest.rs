@@ -155,21 +155,26 @@ fn write_fsync(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 pub fn next_generation_version(store_dir: &Path) -> u64 {
-    if let Ok(m) = load_current_manifest(store_dir) {
-        return m.version.saturating_add(1);
-    }
-    let mut max_v = 0u64;
+    let mut max_v = load_current_manifest(store_dir)
+        .map(|m| m.version)
+        .unwrap_or(0);
     if let Ok(rd) = fs::read_dir(store_dir) {
         for ent in rd.flatten() {
             let nm = ent.file_name().to_string_lossy().into_owned();
-            if let Some(rest) = nm.strip_prefix("manifest.v").and_then(|s| s.strip_suffix(".json")) {
-                if let Ok(v) = rest.parse::<u64>() {
-                    max_v = max_v.max(v);
+            for (pfx, sfx) in [
+                ("manifest.v", ".json"),
+                ("cases.v", ".jsonl"),
+                ("seal.v", ".json"),
+            ] {
+                if let Some(rest) = nm.strip_prefix(pfx).and_then(|s| s.strip_suffix(sfx)) {
+                    if let Ok(v) = rest.parse::<u64>() {
+                        max_v = max_v.max(v);
+                    }
                 }
             }
         }
     }
-    max_v + 1
+    max_v.saturating_add(1)
 }
 
 /// 기존 세대의 아티팩트는 그대로 두고 판례 메타데이터 파일만 붙인 새 세대를 커밋한다(#922).
@@ -189,6 +194,15 @@ pub fn attach_cases_generation(
     let cur = load_current_manifest(store_dir)?;
     if cases_count == 0 || cases_bytes.is_empty() {
         return Err("붙일 판례 메타데이터가 0건입니다 (판례 XML 디렉터리 확인)".into());
+    }
+    let actual_lines = cases_bytes
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.iter().all(|b| b.is_ascii_whitespace()))
+        .count();
+    if actual_lines != cases_count {
+        return Err(format!(
+            "판례 메타데이터 행 수 불일치: cases_count={cases_count}, 실제 행 수={actual_lines}"
+        ));
     }
     let cases_sha256 = sha256_bytes(cases_bytes);
     if cur.cases_count == cases_count
