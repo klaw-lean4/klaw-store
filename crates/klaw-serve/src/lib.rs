@@ -3612,9 +3612,17 @@ impl ServeState {
 
         let nodes: Vec<PortalWorkerNode> = nodes_map.into_values().collect();
         let metrics = self.portal_worker_metrics.lock().unwrap().clone();
+        // 큰 base64 본문은 목록에서 빼고 크기만 싣는다. 결과 본문은
+        // GET /v1/workers/jobs/{job_id} 로 하나씩 가져간다.
+        let jobs_total = jobs.len();
+        jobs.truncate(SNAPSHOT_MAX_JOBS);
+        for j in jobs.iter_mut() {
+            strip_job_blobs(j);
+        }
         json!({
             "nodes": nodes,
             "jobs": jobs,
+            "jobs_total": jobs_total,
             "audit_sample_bps": metrics.audit_sample_bps,
             "determinism_failures": metrics.determinism_failures,
             "min_idle_vram_mb": metrics.min_idle_vram_mb,
@@ -5710,6 +5718,7 @@ fn handle_request_inner(
                 "payload_b64": payload_b64
             });
             jobs.push_front(job.clone());
+            prune_finished_jobs(&mut jobs, PORTAL_JOBS_RETAIN);
             drop(jobs);
             state.notify_workers_changed();
             return HttpResponse::json(201, &job);
@@ -6784,6 +6793,19 @@ fn handle_request_inner(
         return HttpResponse::json(200, &state.build_workers_snapshot());
     }
 
+    if let Some(job_id) = norm_path.strip_prefix("/v1/workers/jobs/") {
+        if !job_id.is_empty() && !job_id.contains('/') {
+            let jobs = state.portal_jobs.read().unwrap();
+            if let Some(j) = jobs
+                .iter()
+                .find(|j| j.get("job_id").and_then(|v| v.as_str()) == Some(job_id))
+            {
+                return HttpResponse::json(200, j);
+            }
+            return HttpResponse::err(404, "not_found", format!("작업을 찾을 수 없음: {job_id}"));
+        }
+    }
+
     if norm_path == "/v1/reviews" {
         let law_filter = query.get("law_id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let reviews = state.portal_reviews.read().unwrap();
@@ -6802,6 +6824,48 @@ fn handle_request_inner(
 }
 
 const KEEPALIVE_IDLE_SECS: u64 = 5;
+/// `/v1/workers` 스냅샷·SSE 에 싣는 최근 작업 수 상한.
+const SNAPSHOT_MAX_JOBS: usize = 200;
+/// 메모리에 남기는 작업 수 상한. 넘으면 끝난 작업부터 오래된 순으로 버린다.
+const PORTAL_JOBS_RETAIN: usize = 2000;
+/// 원격 GPU 작업 경로(`/v1/workers/jobs*`)의 요청 본문 상한.
+const WORKER_JOB_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+fn strip_job_blobs(j: &mut serde_json::Value) {
+    let Some(obj) = j.as_object_mut() else {
+        return;
+    };
+    for (key, size_key) in [("payload_b64", "payload_b64_len"), ("result_b64", "result_b64_len")] {
+        if let Some(v) = obj.remove(key) {
+            let n = v.as_str().map_or(0, str::len);
+            obj.insert(size_key.into(), json!(n));
+        }
+    }
+}
+
+fn prune_finished_jobs(jobs: &mut VecDeque<serde_json::Value>, retain: usize) {
+    if jobs.len() <= retain {
+        return;
+    }
+    let mut excess = jobs.len() - retain;
+    // 뒤(오래된 쪽)부터 끝난 작업만 지운다. 대기·실행 중 작업은 남긴다.
+    let mut i = jobs.len();
+    while i > 0 && excess > 0 {
+        i -= 1;
+        let finished = matches!(
+            jobs[i]
+                .get("status")
+                .or_else(|| jobs[i].get("state"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            "completed" | "failed" | "cancelled"
+        );
+        if finished {
+            jobs.remove(i);
+            excess -= 1;
+        }
+    }
+}
 const KEEPALIVE_MAX_REQUESTS: usize = 100;
 const MAX_REQUEST_LINE_BYTES: usize = 8192;
 const MAX_HEADER_LINE_BYTES: usize = 8192;
@@ -6860,7 +6924,16 @@ fn handle_connection(
             Ok(_) => false,
             Err(_) => true,
         };
-        const MAX_BODY_BYTES: usize = 1024 * 1024;
+        // 원격 GPU 작업 페이로드·결과는 1 MiB 를 넘을 수 있어 작업 경로만 상한을 키운다.
+        let max_body_bytes: usize = if req_line
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|p| p.starts_with("/v1/workers/jobs"))
+        {
+            WORKER_JOB_MAX_BODY_BYTES
+        } else {
+            1024 * 1024
+        };
         let mut too_many_headers = false;
         let mut header_line_too_long = false;
         let mut payload_too_large = false;
@@ -6888,7 +6961,7 @@ fn handle_connection(
                                 conn_hdr = Some(val.trim().to_ascii_lowercase());
                             } else if name_trimmed.eq_ignore_ascii_case("content-length") {
                                 match val.trim().parse::<usize>() {
-                                    Ok(n) if n <= MAX_BODY_BYTES => content_length = n,
+                                    Ok(n) if n <= max_body_bytes => content_length = n,
                                     _ => payload_too_large = true,
                                 }
                             }
@@ -13707,7 +13780,22 @@ done
         let r = handle_request_with_body(&st, "POST", &format!("/v1/workers/jobs/{done_id}/cancel"), b"");
         assert_eq!(r.status, 409);
         assert_eq!(job_field(&st, &done_id, "status"), "completed");
-        assert_eq!(job_field(&st, &done_id, "result_b64"), "AA==");
+        // 목록 스냅샷에는 본문 대신 크기만 싣고, 본문은 단건 조회로 가져온다.
+        assert!(job_field(&st, &done_id, "result_b64").is_null());
+        assert_eq!(job_field(&st, &done_id, "result_b64_len"), 4);
+        let one = handle_request(&st, "GET", &format!("/v1/workers/jobs/{done_id}"));
+        assert_eq!(one.status, 200);
+        let one_v: serde_json::Value = serde_json::from_slice(&one.body).unwrap();
+        assert_eq!(one_v["result_b64"], "AA==");
+        assert_eq!(handle_request(&st, "GET", "/v1/workers/jobs/no-such-job").status, 404);
+
+        let mut dq: VecDeque<serde_json::Value> = VecDeque::new();
+        for i in 0..5 {
+            dq.push_back(json!({"job_id": format!("j{i}"), "status": if i == 4 { "queued" } else { "completed" }}));
+        }
+        prune_finished_jobs(&mut dq, 2);
+        let ids: Vec<&str> = dq.iter().map(|j| j["job_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["j0", "j4"], "오래된 끝난 작업부터 버리고 대기 작업은 남긴다");
 
         // lease 수가 이미 0이면 취소해도 반납 메트릭을 올리지 않는다.
         let zero_id = lease_fixture(&st, "cancel-01", &[], "cancel-c");
