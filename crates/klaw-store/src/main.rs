@@ -1,6 +1,9 @@
 //! `klaw-store` CLI (`#388` Part 2):
 //! - `klaw-store verify [--store] <STORE_DIR>`
-//! - `klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND]`
+//! - `klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]`
+//! - `klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]`
+//! - `klaw-store export-report --store <STORE_DIR> --out <OUT_DIR>`
+//! - `klaw-store export-lean --store <STORE_DIR> --out <OUT_DIR>`
 
 use klaw_store::export::{export_lean, export_report};
 use klaw_store::ingest::{ingest_build_dir_with_options, merge_sub_stores};
