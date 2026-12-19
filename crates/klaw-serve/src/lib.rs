@@ -5993,9 +5993,11 @@ fn handle_request_inner(
                 }
                 drop(jobs);
 
-                let Some(job) = updated_job else {
+                let Some(mut job) = updated_job else {
                     return HttpResponse::err(404, "not_found", format!("작업을 찾을 수 없음: {job_id}"));
                 };
+                // 워커의 응답 수신 상한을 넘지 않도록 결과 응답에는 본문을 되돌려주지 않는다.
+                strip_job_blobs(&mut job);
 
                 if foreign {
                     state
@@ -12262,7 +12264,7 @@ done
         assert_eq!(res_val["job"]["status"], "completed");
         assert_eq!(res_val["job"]["summary"], "processed law_p01");
         assert_eq!(res_val["job"]["duration_ms"], 42);
-        assert_eq!(res_val["job"]["result_b64"], "S05SMQ==");
+        assert_eq!(res_val["job"]["result_b64_len"], 8);
         assert_eq!(res_val["job"]["backend"], "gpu");
 
         // Verify active_leases decremented to 0 and completed_jobs incremented to 3
