@@ -494,4 +494,94 @@ mod tests {
         assert_eq!(v["sub_hashes"]["ingest"].as_str(), Some(h));
         assert_eq!(h, env!("KLAW_STORE_INGEST_SRC_HASH"));
     }
+
+    #[test]
+    fn stage0_repro_build_rs_scope_truncation_and_silent_missing_file() {
+        use std::process::Command;
+        let tmp = std::env::temp_dir().join(format!("klaw_store_stage0_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+
+        let build_rs = Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs");
+        let bin_ext = if cfg!(windows) { ".exe" } else { "" };
+        let runner = tmp.join(format!("build_runner{bin_ext}"));
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let status = Command::new(rustc)
+            .arg("--edition=2021")
+            .arg(&build_rs)
+            .arg("-o")
+            .arg(&runner)
+            .status()
+            .expect("compile build.rs");
+        assert!(status.success(), "build.rs standalone compile failed");
+
+        let run_sig = |dir: &Path| -> Result<String, i32> {
+            let out = Command::new(&runner)
+                .env("CARGO_MANIFEST_DIR", dir)
+                .output()
+                .expect("run build_runner");
+            if !out.status.success() {
+                return Err(out.status.code().unwrap_or(1));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let line = stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("cargo:rustc-env=KLAW_STORE_INGEST_SRC_HASH="))
+                .expect("rustc-env line")
+                .to_string();
+            Ok(line)
+        };
+
+        // 반례 1: 필수 소스 파일 누락 시 빈 문자열 침묵 해싱 대신 빌드 실패해야 함
+        let missing_res = run_sig(&tmp);
+        assert!(
+            missing_res.is_err(),
+            "missing source files must fail build.rs instead of silent empty hashing"
+        );
+
+        for f in [
+            "ingest.rs",
+            "manifest.rs",
+            "pack.rs",
+            "norms_idx.rs",
+            "search_idx.rs",
+            "graph.rs",
+            "key.rs",
+            "seal.rs",
+            "main.rs",
+            "lib.rs",
+        ] {
+            std::fs::write(tmp.join("src").join(f), "pub fn base() -> u32 { 1 }\n").unwrap();
+        }
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\nname=\"klaw-store\"\nversion=\"0.1.0\"\n").unwrap();
+        let h_base = run_sig(&tmp).expect("valid tree must succeed");
+
+        // 반례 2 (#19 완료 조건): norms_idx.rs / search_idx.rs 변경 시 해시가 갱신되어야 함
+        std::fs::write(tmp.join("src/norms_idx.rs"), "pub fn base() -> u32 { 2 }\n").unwrap();
+        let h_norms = run_sig(&tmp).unwrap();
+        assert_ne!(h_base, h_norms, "norms_idx.rs change must update ingest code_sem_hash");
+
+        // 반례 3: #[cfg(test)] 뒤 프로덕션 코드 절단 금지
+        std::fs::write(
+            tmp.join("src/ingest.rs"),
+            "#[cfg(test)]\nfn t() {}\npub fn prod() -> u32 { 10 }\n",
+        )
+        .unwrap();
+        let h_mid1 = run_sig(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("src/ingest.rs"),
+            "#[cfg(test)]\nfn t() {}\npub fn prod() -> u32 { 20 }\n",
+        )
+        .unwrap();
+        let h_mid2 = run_sig(&tmp).unwrap();
+        assert_ne!(h_mid1, h_mid2, "production code after #[cfg(test)] must not be truncated");
+
+        // 반례 4: 토큰 경계 접힘 금지 (`a && b` vs `a & &b`)
+        std::fs::write(tmp.join("src/ingest.rs"), "pub fn f(a: bool, b: bool) -> bool { a && b }\n").unwrap();
+        let h_tok1 = run_sig(&tmp).unwrap();
+        std::fs::write(tmp.join("src/ingest.rs"), "pub fn f(a: bool, b: bool) -> bool { a & &b }\n").unwrap();
+        let h_tok2 = run_sig(&tmp).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_ne!(h_tok1, h_tok2, "`&&` vs `& &` must produce distinct hashes");
+    }
 }
