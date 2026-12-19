@@ -18,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 
 // 아래 schema_id 3종은 이 크레이트 내부 번들 식별자다. klaw-spec v1 계약으로 아직
 // 등록되지 않았으므로(INV-01), 외부 소비자는 동결된 스키마로 취급하면 안 된다.
-// 등록은 klaw-spec 쪽 후속 작업으로 분리한다 (#9 비차단 항목).
+// 등록은 klaw-spec 쪽 후속 작업으로 분리한다 (#9 비차단 항목, klaw-lean4/klaw-spec#4).
 pub const REPORT_METRICS_SCHEMA_ID: &str = "klaw.store.v1.report_metrics";
 pub const REPORT_BUNDLE_SCHEMA_ID: &str = "klaw.store.v1.report_bundle";
 pub const LEAN_EXPORT_SCHEMA_ID: &str = "klaw.store.v1.lean_export";
