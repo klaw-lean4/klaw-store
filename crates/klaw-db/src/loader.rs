@@ -957,6 +957,36 @@ pub struct VersionRecord {
     pub dup_articles: usize,
 }
 
+fn build_article_body_json(art: &Art, code: i64) -> Result<Value> {
+    let mut paras_json: Vec<Value> = Vec::new();
+    for p in &art.paras {
+        let mut items: Vec<Value> = Vec::new();
+        for it in &p.items {
+            let mut subs: Vec<Value> = Vec::new();
+            for sub in &it.subs {
+                let mut sub_json = json!({"no": int_to_i64(&sub.no)?, "text": sub.text});
+                if sub.deleted {
+                    sub_json["deleted"] = json!(true);
+                }
+                subs.push(sub_json);
+            }
+            let mut item_json = json!({"no": int_to_i64(&it.no)?, "text": it.text, "subs": subs});
+            if it.deleted {
+                item_json["deleted"] = json!(true);
+            }
+            items.push(item_json);
+        }
+        paras_json.push(json!({"no": int_to_i64(&p.no)?, "text": p.text, "deleted": p.deleted, "items": items}));
+    }
+    Ok(json!({
+        "code": code,
+        "title": art.title,
+        "text": art.text,
+        "deleted": art.deleted,
+        "paras": paras_json,
+    }))
+}
+
 pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate) -> Result<VersionRecord> {
     let raw_xml = fs::read(xml_path)?;
     let raw_hash = hex::encode(Sha256::digest(&raw_xml));
@@ -1068,25 +1098,7 @@ pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate
             Some(ae) if ae >= effective => ae,
             _ => effective,
         };
-        let mut paras_json: Vec<Value> = Vec::new();
-        for p in &art.paras {
-            let mut items: Vec<Value> = Vec::new();
-            for it in &p.items {
-                let mut subs: Vec<Value> = Vec::new();
-                for sub in &it.subs {
-                    subs.push(json!({"no": int_to_i64(&sub.no)?, "text": sub.text}));
-                }
-                items.push(json!({"no": int_to_i64(&it.no)?, "text": it.text, "subs": subs}));
-            }
-            paras_json.push(json!({"no": int_to_i64(&p.no)?, "text": p.text, "deleted": p.deleted, "items": items}));
-        }
-        let body = json!({
-            "code": code,
-            "title": art.title,
-            "text": art.text,
-            "deleted": art.deleted,
-            "paras": paras_json,
-        });
+        let body = build_article_body_json(art, code)?;
         articles.push(ArticleRow {
             mst: mst.clone(),
             law_id: law_id.clone(),
@@ -2695,6 +2707,63 @@ mod tests {
         bad_records[0].mst = "law:100$klaw_do$x".into();
         let sql = build_load_sql(&bad_records, eff, &["law".into()], "note", Some(1));
         assert!(sql.contains("DO $klaw_do_1$ BEGIN") && sql.contains("END $klaw_do_1$;"), "{sql}");
+    }
+
+    #[test]
+    fn issue_13_preserves_deleted_flag_on_items_and_subs() {
+        let art = Art {
+            code: klaw_xml::py::Int::Small(1000),
+            title: "시험조".into(),
+            text: "제1조(시험조)".into(),
+            deleted: false,
+            paras: vec![klaw_xml::Para {
+                no: klaw_xml::py::Int::Small(1),
+                text: "①".into(),
+                deleted: false,
+                items: vec![
+                    klaw_xml::Item {
+                        no: klaw_xml::py::Int::Small(1000),
+                        text: "1. 삭제 <2020. 1. 1.>".into(),
+                        deleted: true,
+                        subs: vec![
+                            klaw_xml::Sub {
+                                no: klaw_xml::py::Int::Small(1),
+                                text: "가. 삭제".into(),
+                                deleted: true,
+                            },
+                            klaw_xml::Sub {
+                                no: klaw_xml::py::Int::Small(2),
+                                text: "나. 살아있음".into(),
+                                deleted: false,
+                            },
+                        ],
+                    },
+                    klaw_xml::Item {
+                        no: klaw_xml::py::Int::Small(2000),
+                        text: "2. 살아있음".into(),
+                        deleted: false,
+                        subs: vec![klaw_xml::Sub {
+                            no: klaw_xml::py::Int::Small(1),
+                            text: "가. 삭제 <2021. 1. 1.>".into(),
+                            deleted: true,
+                        }],
+                    },
+                ],
+            }],
+            effective: None,
+            note_date: None,
+            note_detc: vec![],
+            fine_text: None,
+            no_sem: false,
+            own_name: None,
+        };
+        let body = build_article_body_json(&art, 1000).unwrap();
+        let items = body["paras"][0]["items"].as_array().unwrap();
+        assert_eq!(items[0].get("deleted"), Some(&json!(true)));
+        assert_eq!(items[0]["subs"][0].get("deleted"), Some(&json!(true)));
+        assert!(items[0]["subs"][1].get("deleted").is_none());
+        assert!(items[1].get("deleted").is_none());
+        assert_eq!(items[1]["subs"][0].get("deleted"), Some(&json!(true)));
     }
 
 }
