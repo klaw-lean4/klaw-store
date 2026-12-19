@@ -3056,4 +3056,37 @@ mod tests {
 
         let _ = fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn stage0_repro_stale_or_corrupt_manifest_must_not_silently_bypass_files() {
+        let d = std::env::temp_dir().join(format!("klaw_store_stage0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let sem = d.join("sem");
+        fs::create_dir_all(&sem).unwrap();
+        fs::write(sem.join("000100.jsonl"), "{\"_meta\":true}\n{\"txt\":\"abc\"}\n").unwrap();
+
+        // 반례 1: 앞줄이 깨진 쓰레기이고 마지막 줄만 `_merkle_root` 인 손상 매니페스트를 유효로 믿으면 안 됨
+        fs::write(
+            sem.join("_manifest.jsonl"),
+            "NOT_VALID_JSON_ENTRY\n{\"_merkle_root\":\"fake_root\"}\n",
+        )
+        .unwrap();
+        SEM_FILE_OPENS.with(|c| c.set(0));
+        let res = compute_ingest_fingerprint(&d, &d, "2026-12-19", None);
+        let opens = SEM_FILE_OPENS.with(|c| c.get());
+        assert!(
+            res.is_err() || opens > 0,
+            "corrupt _manifest.jsonl must either error or fall back to hashing sem/*.jsonl (opens={opens})"
+        );
+
+        // 반례 2: 디스크에 새 sem/000200.jsonl 이 추가되었는데 옛 _manifest.jsonl(count=1)만 믿고 동일 지문을 내면 안 됨
+        let fp_before = compute_ingest_fingerprint(&d, &d, "2026-12-19", None).unwrap_or_default();
+        fs::write(sem.join("000200.jsonl"), "{\"_meta\":true}\n{\"txt\":\"new_law\"}\n").unwrap();
+        let fp_after = compute_ingest_fingerprint(&d, &d, "2026-12-19", None).unwrap_or_default();
+        let _ = fs::remove_dir_all(&d);
+        assert_ne!(
+            fp_before, fp_after,
+            "adding sem/000200.jsonl under a stale _manifest.jsonl must change fingerprint or error"
+        );
+    }
 }
