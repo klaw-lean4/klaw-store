@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]\n  klaw-store attach-cases --store <STORE_DIR> --case-meta-dir SNAP_PREC_DIR\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]\n  klaw-store export-report --store <STORE_DIR> --out <OUT_DIR>\n  klaw-store export-lean --store <STORE_DIR> --out <OUT_DIR>"
+        "usage:\n  klaw-store --cache-sig\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]\n  klaw-store attach-cases --store <STORE_DIR> --case-meta-dir SNAP_PREC_DIR\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]\n  klaw-store export-report --store <STORE_DIR> --out <OUT_DIR>\n  klaw-store export-lean --store <STORE_DIR> --out <OUT_DIR>"
     );
 }
 
@@ -545,6 +545,7 @@ mod tests {
 
         for f in [
             "ingest.rs",
+            "law_slices.rs",
             "manifest.rs",
             "pack.rs",
             "norms_idx.rs",
@@ -599,9 +600,33 @@ mod tests {
             "/* block comment */\npub   fn   idx ( x : char ) -> bool { x == '\"' }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(2, 2); } }\n",
         )
         .unwrap();
-        std::fs::write(tmp.join("Cargo.toml"), "# toml comment\n[package]\nname=\"klaw-store\"\nversion=\"0.1.0\"\n").unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "# toml comment\n[package]\nname = \"klaw-store\" # inline comment\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(tmp.join("src/bench.rs"), "pub fn bench_only() -> u32 { 999 }\n").unwrap();
+        std::fs::write(
+            tmp.join("src/search_idx.rs"),
+            "/* block comment */\npub   fn   idx ( x : char ) -> bool { x == '\"' }\n#[allow(dead_code)]\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(2, 2); } }\n",
+        )
+        .unwrap();
         let h_cos2 = run_sig(&tmp).unwrap();
+        assert_eq!(h_cos1, h_cos2, "comment/ws/cfg(test)/bench.rs/TOML-comment changes must preserve ingest hash");
+
+        // 양성 대조: Cargo.lock 의 klaw-store 의존 패치는 해시를 갱신하되, 형제 크레이트(klaw-serve) 전용 의존 변경은 해시를 유지해야 함
+        let lock_v1 = concat!(
+            "[[package]]\nname = \"klaw-store\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde_json\",\n]\n\n",
+            "[[package]]\nname = \"serde_json\"\nversion = \"1.0.100\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111\"\n\n",
+            "[[package]]\nname = \"klaw-serve\"\nversion = \"0.1.0\"\ndependencies = [\n \"only_serve_dep\",\n]\n\n",
+            "[[package]]\nname = \"only_serve_dep\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aaaa\"\n"
+        );
+        std::fs::write(tmp.join("Cargo.lock"), lock_v1).unwrap();
+        let h_lock1 = run_sig(&tmp).unwrap();
+        let lock_sibling_only = lock_v1.replace("checksum = \"aaaa\"", "checksum = \"bbbb\"");
+        std::fs::write(tmp.join("Cargo.lock"), &lock_sibling_only).unwrap();
+        let h_lock_sib = run_sig(&tmp).unwrap();
+        assert_eq!(h_lock1, h_lock_sib, "sibling-only Cargo.lock update must preserve klaw-store hash");
+        let lock_store_dep = lock_v1.replace("checksum = \"1111\"", "checksum = \"2222\"");
+        std::fs::write(tmp.join("Cargo.lock"), &lock_store_dep).unwrap();
+        let h_lock2 = run_sig(&tmp).unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
-        assert_eq!(h_cos1, h_cos2, "comment/ws/cfg(test)/TOML-comment changes must preserve ingest hash");
+        assert_ne!(h_lock1, h_lock2, "klaw-store transitive Cargo.lock update must update ingest hash");
     }
 }

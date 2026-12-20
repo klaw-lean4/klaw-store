@@ -109,6 +109,12 @@ pub fn manifest_artifacts(m: &StoreManifest) -> Result<Vec<ManifestArtifact>, St
         &m.abbreviations_sha256,
     )?;
     add_optional_pair(&mut out, "cases", &m.cases_file, &m.cases_sha256)?;
+    add_optional_pair(
+        &mut out,
+        "law_slices",
+        &m.law_slices_file,
+        &m.law_slices_sha256,
+    )?;
     Ok(out)
 }
 

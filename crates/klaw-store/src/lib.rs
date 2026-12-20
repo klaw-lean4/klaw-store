@@ -12,6 +12,7 @@ pub mod export;
 pub mod graph;
 pub mod ingest;
 pub mod key;
+pub mod law_slices;
 pub mod manifest;
 pub mod norms;
 pub mod norms_idx;

@@ -2,6 +2,7 @@
 
 use crate::graph::{GraphStore, KlawGraph, KlawGraphView};
 use crate::key::Provenance12;
+use crate::law_slices::LawSliceIndex;
 use crate::norms_idx::NormIndex;
 use crate::pack::{decode_provenance_auto, encode_provenance_bin, PackBuildStats, UnitPackReader};
 use crate::seal;
@@ -90,6 +91,11 @@ pub struct StoreManifest {
     pub cases_sha256: Option<String>,
     #[serde(default)]
     pub cases_count: usize,
+    /// 세대별 법령 슬라이스 색인(`law_slices.v{N}.idx`, #18). 없는 세대·병합 스토어는 `None`.
+    #[serde(default)]
+    pub law_slices_file: Option<String>,
+    #[serde(default)]
+    pub law_slices_sha256: Option<String>,
     #[serde(default)]
     pub ingest_fingerprint: Option<String>,
 }
@@ -114,6 +120,7 @@ pub struct ExtraStoreFiles<'a> {
     pub unit_surfaces_prewritten: Option<(String, String)>,
     pub abbreviations_bytes: Option<&'a [u8]>,
     pub cases_bytes: Option<(usize, &'a [u8])>,
+    pub law_slices_prewritten: Option<(String, String)>,
     pub ingest_fingerprint: Option<String>,
 }
 
@@ -165,6 +172,8 @@ pub fn next_generation_version(store_dir: &Path) -> u64 {
                 ("manifest.v", ".json"),
                 ("cases.v", ".jsonl"),
                 ("seal.v", ".json"),
+                ("verify.v", ".json"),
+                ("law_slices.v", ".idx"),
             ] {
                 if let Some(rest) = nm.strip_prefix(pfx).and_then(|s| s.strip_suffix(sfx)) {
                     if let Ok(v) = rest.parse::<u64>() {
@@ -387,6 +396,11 @@ pub fn commit_generation_full(
         None => (None, None, 0),
     };
 
+    let (law_slices_file, law_slices_sha256) = match extra.law_slices_prewritten {
+        Some((f, sha)) => (Some(f), Some(sha)),
+        None => (None, None),
+    };
+
     let manifest = StoreManifest {
         version,
         snap_date: graph.snap_date.clone(),
@@ -423,6 +437,8 @@ pub fn commit_generation_full(
         cases_file,
         cases_sha256,
         cases_count,
+        law_slices_file,
+        law_slices_sha256,
         ingest_fingerprint: extra.ingest_fingerprint,
     };
 
@@ -528,6 +544,7 @@ pub fn open_store_fast(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), S
         &m.unit_surfaces_file,
         &m.abbreviations_file,
         &m.cases_file,
+        &m.law_slices_file,
     ]
     .into_iter()
     .flatten()
@@ -570,6 +587,7 @@ pub fn open_store_view(store_dir: &Path) -> Result<(StoreManifest, KlawGraphView
         &m.unit_surfaces_file,
         &m.abbreviations_file,
         &m.cases_file,
+        &m.law_slices_file,
     ]
     .into_iter()
     .flatten()
@@ -643,6 +661,7 @@ fn precheck_store_files(store_dir: &Path, m: &StoreManifest) -> Result<(), Strin
         &m.unit_surfaces_file,
         &m.abbreviations_file,
         &m.cases_file,
+        &m.law_slices_file,
     ]
     .into_iter()
     .flatten()
@@ -913,6 +932,15 @@ fn verify_fast_headers(store_dir: &Path, m: &StoreManifest) -> Result<(), String
     } else if m.units_pack_file.is_some() != m.units_idx_file.is_some() {
         return Err("units_pack 과 units_idx 파일 비대칭".into());
     }
+    if let Some(lsf) = &m.law_slices_file {
+        let (_slice_count, total_units) = LawSliceIndex::inspect_header(&store_dir.join(lsf))?;
+        if total_units != m.total_units_count {
+            return Err(format!(
+                "law_slices.idx total_units({total_units}) != total_units_count({})",
+                m.total_units_count
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1140,6 +1168,21 @@ fn verify_store_artifacts(store_dir: &Path, m: &StoreManifest) -> Result<(), Str
         &m.abbreviations_sha256,
     )?;
     check_optional_pair(store_dir, "cases", &m.cases_file, &m.cases_sha256)?;
+    if let Some(lsf) = check_optional_pair(
+        store_dir,
+        "law_slices",
+        &m.law_slices_file,
+        &m.law_slices_sha256,
+    )? {
+        let idx = LawSliceIndex::load(&store_dir.join(&lsf))?;
+        if idx.total_units() != m.total_units_count {
+            return Err(format!(
+                "law_slices.idx total_units({}) != total_units_count({})",
+                idx.total_units(),
+                m.total_units_count
+            ));
+        }
+    }
 
     Ok(())
 }

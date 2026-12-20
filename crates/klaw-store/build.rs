@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 const REQUIRED_FILES: &[&str] = &[
     "src/ingest.rs",
+    "src/law_slices.rs",
     "src/manifest.rs",
     "src/pack.rs",
     "src/norms_idx.rs",
@@ -34,6 +35,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", src_dir.display());
     let mut files = Vec::new();
     collect_rs_files(&src_dir, &mut files);
+    // `src/lib.rs` 에서 `#[cfg(test)] mod bench;` 로만 선언된 테스트 전용 벤치 모듈은 제외한다.
+    files.retain(|p| {
+        let rel = rel_posix(p.strip_prefix(base).unwrap_or(p));
+        rel != "src/bench.rs"
+    });
     if files.is_empty() {
         panic!(
             "klaw-store/build.rs: no Rust source files under {}",
@@ -47,7 +53,27 @@ fn main() {
     });
 
     let mut hasher = Sha256State::new();
-    hasher.update(b"klaw-store-ingest-src-sha256-v2\0");
+    hasher.update(b"klaw-store-ingest-src-sha256-v3\0");
+
+    // build.rs 자체 해싱 (정규화·범위 로직 변경 시 무효화 보장)
+    let build_rs_path = base.join("build.rs");
+    let build_rs_src = if build_rs_path.is_file() {
+        println!("cargo:rerun-if-changed={}", build_rs_path.display());
+        fs::read_to_string(&build_rs_path).unwrap_or_else(|e| {
+            panic!(
+                "klaw-store/build.rs: failed to read {}: {e}",
+                build_rs_path.display()
+            )
+        })
+    } else {
+        include_str!("build.rs").to_string()
+    };
+    let build_rs_norm = normalize_rust_tokens(&build_rs_src);
+    hasher.update(b"build.rs\0");
+    hasher.update(&(build_rs_norm.len() as u64).to_le_bytes());
+    hasher.update(build_rs_norm.as_bytes());
+    hasher.update(&[0xffu8]);
+
     for path in files {
         println!("cargo:rerun-if-changed={}", path.display());
         let rel = rel_posix(path.strip_prefix(base).unwrap_or(&path));
@@ -61,15 +87,41 @@ fn main() {
         hasher.update(&[0xffu8]);
     }
     let cargo_toml = base.join("Cargo.toml");
-    if cargo_toml.is_file() {
-        println!("cargo:rerun-if-changed={}", cargo_toml.display());
-        let toml_src = fs::read_to_string(&cargo_toml)
-            .unwrap_or_else(|e| panic!("klaw-store/build.rs: failed to read {}: {e}", cargo_toml.display()));
-        let toml_norm = strip_toml_comments(&toml_src);
-        hasher.update(b"Cargo.toml\0");
-        hasher.update(&(toml_norm.len() as u64).to_le_bytes());
-        hasher.update(toml_norm.as_bytes());
+    if !cargo_toml.is_file() {
+        panic!(
+            "klaw-store/build.rs: required manifest is missing: {}",
+            cargo_toml.display()
+        );
     }
+    println!("cargo:rerun-if-changed={}", cargo_toml.display());
+    let toml_src = fs::read_to_string(&cargo_toml)
+        .unwrap_or_else(|e| panic!("klaw-store/build.rs: failed to read {}: {e}", cargo_toml.display()));
+    let toml_norm = strip_toml_comments(&toml_src);
+    hasher.update(b"Cargo.toml\0");
+    hasher.update(&(toml_norm.len() as u64).to_le_bytes());
+    hasher.update(toml_norm.as_bytes());
+    hasher.update(&[0xffu8]);
+
+    // 워크스페이스 또는 크레이트 Cargo.lock 내 `klaw-store` 전이 의존 클로저 해싱
+    // (형제 크레이트 전용 의존 변경에는 불변, klaw-store 의존 패치 업데이트에는 즉시 갱신).
+    for lock_cand in [base.join("Cargo.lock"), base.join("../../Cargo.lock")] {
+        if lock_cand.is_file() {
+            println!("cargo:rerun-if-changed={}", lock_cand.display());
+            let lock_src = fs::read_to_string(&lock_cand).unwrap_or_else(|e| {
+                panic!(
+                    "klaw-store/build.rs: failed to read {}: {e}",
+                    lock_cand.display()
+                )
+            });
+            let lock_closure = extract_crate_lock_closure(&lock_src, "klaw-store");
+            hasher.update(b"Cargo.lock:klaw-store\0");
+            hasher.update(&(lock_closure.len() as u64).to_le_bytes());
+            hasher.update(lock_closure.as_bytes());
+            hasher.update(&[0xffu8]);
+            break;
+        }
+    }
+
     let hex = hasher.finalize_hex();
     let sig = format!("KLW_INGEST_SRC_{}", &hex[..32]);
     println!("cargo:rustc-env=KLAW_STORE_INGEST_SRC_HASH={sig}");
@@ -99,14 +151,177 @@ fn rel_posix(p: &Path) -> String {
 fn strip_toml_comments(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     for line in src.lines() {
-        let t = line.trim();
-        if t.starts_with('#') || t.is_empty() {
+        let mut in_str = false;
+        let mut esc = false;
+        let mut cut = line.len();
+        for (idx, ch) in line.char_indices() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+            } else if ch == '"' {
+                in_str = true;
+            } else if ch == '#' {
+                cut = idx;
+                break;
+            }
+        }
+        let trimmed = line[..cut].trim();
+        if trimmed.is_empty() {
             continue;
         }
-        out.push_str(t);
+        let mut in_q = false;
+        let mut q_esc = false;
+        let mut prev_ws = false;
+        for ch in trimmed.chars() {
+            if in_q {
+                out.push(ch);
+                if q_esc {
+                    q_esc = false;
+                } else if ch == '\\' {
+                    q_esc = true;
+                } else if ch == '"' {
+                    in_q = false;
+                }
+                prev_ws = false;
+            } else if ch == '"' {
+                in_q = true;
+                prev_ws = false;
+                out.push(ch);
+            } else if ch.is_whitespace() {
+                prev_ws = true;
+            } else {
+                if prev_ws
+                    && !out.ends_with(['=', '[', ']', '{', '}', ',', '\n'])
+                    && !matches!(ch, '=' | '[' | ']' | '{' | '}' | ',')
+                {
+                    out.push(' ');
+                }
+                prev_ws = false;
+                out.push(ch);
+            }
+        }
         out.push('\n');
     }
     out
+}
+
+fn extract_crate_lock_closure(lock_src: &str, root_pkg: &str) -> String {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    #[derive(Default)]
+    struct LockPkg {
+        name: String,
+        version: String,
+        source: String,
+        checksum: String,
+        deps: Vec<String>,
+    }
+
+    let mut pkgs: Vec<LockPkg> = Vec::new();
+    let mut cur: Option<LockPkg> = None;
+    let mut in_deps = false;
+    for raw_line in lock_src.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            if let Some(p) = cur.take() {
+                if !p.name.is_empty() {
+                    pkgs.push(p);
+                }
+            }
+            cur = Some(LockPkg::default());
+            in_deps = false;
+            continue;
+        }
+        let Some(p) = cur.as_mut() else {
+            continue;
+        };
+        if in_deps {
+            if line.starts_with(']') {
+                in_deps = false;
+                continue;
+            }
+            if let Some(s) = line.trim_end_matches(',').trim().strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+                let dep_name = s.split_whitespace().next().unwrap_or(s).to_string();
+                if !dep_name.is_empty() {
+                    p.deps.push(dep_name);
+                }
+            }
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("name = \"").and_then(|s| s.strip_suffix('"')) {
+            p.name = v.to_string();
+        } else if let Some(v) = line.strip_prefix("version = \"").and_then(|s| s.strip_suffix('"')) {
+            p.version = v.to_string();
+        } else if let Some(v) = line.strip_prefix("source = \"").and_then(|s| s.strip_suffix('"')) {
+            p.source = v.to_string();
+        } else if let Some(v) = line.strip_prefix("checksum = \"").and_then(|s| s.strip_suffix('"')) {
+            p.checksum = v.to_string();
+        } else if let Some(rest) = line.strip_prefix("dependencies = [") {
+            if let Some(inner) = rest.strip_suffix(']') {
+                for item in inner.split(',') {
+                    if let Some(s) = item.trim().strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+                        let dep_name = s.split_whitespace().next().unwrap_or(s).to_string();
+                        if !dep_name.is_empty() {
+                            p.deps.push(dep_name);
+                        }
+                    }
+                }
+            } else {
+                in_deps = true;
+            }
+        }
+    }
+    if let Some(p) = cur.take() {
+        if !p.name.is_empty() {
+            pkgs.push(p);
+        }
+    }
+
+    let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, p) in pkgs.iter().enumerate() {
+        by_name.entry(p.name.clone()).or_default().push(idx);
+    }
+
+    let mut visited_names: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    if by_name.contains_key(root_pkg) {
+        visited_names.insert(root_pkg.to_string());
+        queue.push_back(root_pkg.to_string());
+    }
+    while let Some(nm) = queue.pop_front() {
+        if let Some(indices) = by_name.get(&nm) {
+            for &idx in indices {
+                for dep in &pkgs[idx].deps {
+                    if visited_names.insert(dep.clone()) {
+                        queue.push_back(dep.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rows: Vec<String> = Vec::new();
+    for nm in visited_names {
+        if nm == root_pkg {
+            continue;
+        }
+        if let Some(indices) = by_name.get(&nm) {
+            for &idx in indices {
+                let p = &pkgs[idx];
+                rows.push(format!(
+                    "{}\t{}\t{}\t{}",
+                    p.name, p.version, p.source, p.checksum
+                ));
+            }
+        }
+    }
+    rows.sort();
+    rows.join("\n")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -369,15 +584,22 @@ fn filter_cfg_test_tokens<'a>(tokens: &[Tok<'a>]) -> Result<Vec<Tok<'a>>, ()> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0usize;
     while i < tokens.len() {
-        if let Some(attr_end) = match_outer_attr(tokens, i)? {
-            if is_test_only_cfg(&tokens[i + 2..attr_end - 1]) {
-                let mut j = attr_end;
-                while let Some(next_end) = match_outer_attr(tokens, j)? {
-                    j = next_end;
+        if match_outer_attr(tokens, i)?.is_some() {
+            let mut j = i;
+            let mut has_test_cfg = false;
+            while let Some(attr_end) = match_outer_attr(tokens, j)? {
+                if is_test_only_cfg(&tokens[j + 2..attr_end - 1]) {
+                    has_test_cfg = true;
                 }
+                j = attr_end;
+            }
+            if has_test_cfg {
                 i = skip_annotated_item(tokens, j)?;
                 continue;
             }
+            out.extend_from_slice(&tokens[i..j]);
+            i = j;
+            continue;
         }
         out.push(tokens[i]);
         i += 1;
@@ -566,8 +788,8 @@ impl Sha256State {
 
     fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*chunk);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -578,14 +800,14 @@ impl Sha256State {
                 .wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
-        for i in 0..64 {
+        for (&wi, &ki) in w.iter().zip(Self::K.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let t1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(ki)
+                .wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
