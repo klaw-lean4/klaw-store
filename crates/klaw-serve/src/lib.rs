@@ -9990,6 +9990,9 @@ mod tests {
             cases_file: None,
             cases_sha256: None,
             cases_count: 0,
+            law_slices_file: None,
+            law_slices_sha256: None,
+            ingest_src_hash: None,
             ingest_fingerprint: None,
         };
         for mode in [NormLoadMode::Lazy, NormLoadMode::Eager] {
@@ -10888,6 +10891,9 @@ mod tests {
             cases_file: None,
             cases_sha256: None,
             cases_count: 0,
+            law_slices_file: None,
+            law_slices_sha256: None,
+            ingest_src_hash: None,
             ingest_fingerprint: None,
         };
         let graph_bytes = synthetic_law_graph(4, 6, 0x5150, false).to_bytes();
@@ -12639,6 +12645,9 @@ done
             cases_file: None,
             cases_sha256: None,
             cases_count: 0,
+            law_slices_file: None,
+            law_slices_sha256: None,
+            ingest_src_hash: None,
             ingest_fingerprint: None,
         }
     }
