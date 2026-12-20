@@ -731,6 +731,12 @@ components:
           type: string
         plane2_pg_enabled:
           type: boolean
+        store_deferred:
+          type: boolean
+          description: >
+            빌드 모드(`--defer-store` / `KLAW_SERVE_DEFER_STORE=on`)로 기동해
+            스토어 의존 질의(`/v1/laws*`, `/v1/cases*`, `/v1/findings*`)가
+            503 `store_deferred` 로 거부되는 상태 (#23). 기본값 false.
     LawVersion:
       type: object
       required: [mst, law_id, kind, level, name, effective, valid]

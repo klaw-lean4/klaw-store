@@ -3294,21 +3294,24 @@ impl ServeState {
             Some(v) => v,
             None => norms_index_from_env()?,
         };
-        // 빌드 모드에서는 규범 전량 상주(eager)와 프리페치를 강제 해제한다 (#23).
-        let norms_mode_use = if store_deferred {
-            NormLoadMode::Lazy
-        } else {
-            match norms_mode {
-                Some(m) => m,
-                None => norms_mode_from_env()?,
-            }
+        // 환경변수 오타는 빌드 모드에서도 기동 오류로 유지한다(기존 해석기 계약).
+        let norms_mode_requested = match norms_mode {
+            Some(m) => m,
+            None => norms_mode_from_env()?,
         };
-        let norms_prefetch_use = !store_deferred
-            && match norms_prefetch {
-                Some(v) => v,
-                None => norms_prefetch_from_env()?,
-            }
-            && norms_mode_use == NormLoadMode::Lazy;
+        let norms_prefetch_requested = match norms_prefetch {
+            Some(v) => v,
+            None => norms_prefetch_from_env()?,
+        };
+        // 빌드 모드에서는 규범 전량 상주(eager)와 프리페치를 강제 해제한다 (#23).
+        let (norms_mode_use, norms_prefetch_use) = if store_deferred {
+            (NormLoadMode::Lazy, false)
+        } else {
+            (
+                norms_mode_requested,
+                norms_prefetch_requested && norms_mode_requested == NormLoadMode::Lazy,
+            )
+        };
         let norms = load_norms(
             store_dir,
             &manifest,
@@ -12872,9 +12875,14 @@ done
             .contains("klaw_serve_store_deferred 1"));
         assert!(!st.law_derived_initialized());
 
-        // 대조군: 기본 모드는 같은 스토어 질의가 200 이고 지표가 0 이다.
+        // 대조군: 기본 모드는 같은 스토어 질의가 200 이고, 발견을 실제로 적재하며 지표가 0 이다.
+        // (적재 건너뜀 단언이 공허하지 않도록 대조군의 비어 있지 않음을 고정한다 — INV-03/10)
         let st2 = ServeState::load(&store_dir, None, None).unwrap();
         assert!(!st2.store_deferred);
+        assert!(
+            !st2.findings.is_empty(),
+            "대조군 기본 모드는 발견을 적재해야 한다"
+        );
         assert_eq!(handle_request(&st2, "GET", "/v1/laws?limit=5").status, 200);
         assert!(st2
             .build_prometheus()
