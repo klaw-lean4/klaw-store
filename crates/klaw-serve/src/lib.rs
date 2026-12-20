@@ -2015,6 +2015,8 @@ pub struct Observability {
     pub worker_leases_acquired_total: u64,
     pub worker_leases_released_total: u64,
     pub plane2_mode: &'static str,
+    /// 빌드 모드 (#23): 스토어 의존 질의가 503 `store_deferred` 로 거부되는 상태.
+    pub store_deferred: bool,
     pub psql: PsqlPoolObs,
     pub graph_backing_kind: &'static str,
     /// `KLAW_SERVE_GRAPH_BACKING` 이 요청한 백킹.
@@ -2052,6 +2054,7 @@ impl Observability {
             pack.insert((*name).to_string(), json!(u8::from(*readable)));
         }
         json!({
+            "store_deferred": self.store_deferred,
             "http": {
                 "pool_size": self.http_pool_size,
                 "sse_configured_max": self.sse_configured_max,
@@ -2904,6 +2907,17 @@ fn defer_store_from_env() -> Result<bool, String> {
     resolve_defer_store_env(std::env::var("KLAW_SERVE_DEFER_STORE").ok().as_deref())
 }
 
+/// CLI `--defer-store` 와 `KLAW_SERVE_DEFER_STORE` 를 합쳐 빌드 모드 여부를 정한다 (#23).
+/// `main` 이 Plane 2 스냅샷 적재·psql 풀 prewarm 보다 먼저 호출해, 빌드 모드에서는
+/// 그 적재 자체를 건너뛸 수 있게 한다(RSS 절감이 선적재로 무효화되지 않도록).
+pub fn resolve_defer_store(cli_defer_store: bool) -> Result<bool, String> {
+    if cli_defer_store {
+        Ok(true)
+    } else {
+        defer_store_from_env()
+    }
+}
+
 /// 스토어 파생 상태·규범·발견 적재에 의존하는 경로인지 (#23).
 /// 빌드 모드에서는 이 경로만 503 으로 막고 나머지는 그대로 서빙한다.
 fn is_store_dependent_path(norm_path: &str) -> bool {
@@ -3254,7 +3268,7 @@ impl ServeState {
     /// 그래프 백킹·규범 적재 방식을 모두 명시하는 기동. `None` 항목은 환경변수/기본값을 쓴다.
     pub fn load_with_serve_options(
         store_dir: &Path,
-        plane2: Option<Plane2Backend>,
+        mut plane2: Option<Plane2Backend>,
         openapi_path: Option<&Path>,
         opts: ServeLoadOptions,
     ) -> Result<Self, String> {
@@ -3274,6 +3288,13 @@ impl ServeState {
             Some(v) => v,
             None => defer_store_from_env()?,
         };
+        // 빌드 모드에서는 Plane 2 백엔드를 보유하지 않는다 (#23). 호출자가 이미
+        // 적재한 스냅샷을 넘겨도 여기서 떨어뜨려 상주를 끝내고, health 의
+        // `plane2_pg_enabled` 가 질의 차단 상태와 어긋나지 않게 한다.
+        // (`main` 은 적재 자체를 건너뛰므로 이 경로는 라이브러리 호출자용 방어다.)
+        if store_deferred {
+            plane2 = None;
+        }
         let requested_mode = match graph_backing {
             Some(m) => m,
             None => graph_backing_mode_from_env()?,
@@ -3817,6 +3838,7 @@ impl ServeState {
                 .worker_leases_released_total
                 .load(Ordering::Relaxed),
             plane2_mode,
+            store_deferred: self.store_deferred,
             psql,
             graph_backing_kind: self.graph_backing_kind,
             graph_backing_requested: self.graph_backing_requested,
@@ -3922,6 +3944,7 @@ impl ServeState {
         });
 
         json!({
+            "store_deferred": self.store_deferred,
             "uptime_sec": uptime_sec,
             "requests_total": requests_total,
             "errors_total": errors_total,
@@ -5733,6 +5756,17 @@ fn handle_request_inner(
     raw_query: Option<&str>,
     body: &[u8],
 ) -> HttpResponse {
+    // 빌드 모드 (#23): 스토어 의존 질의는 파생 상태를 만들지 않고 명시 거부한다.
+    // 빈 결과로 숨기지 않는다(INV-03). OPTIONS 도 예외가 아니다 — 스토어 경로는
+    // 메서드와 무관하게 503 이라는 계약을 그대로 지킨다. 워커·상태 경로는 아래로 흐른다.
+    if state.store_deferred && is_store_dependent_path(norm_path) {
+        return HttpResponse::err(
+            503,
+            "store_deferred",
+            "빌드 모드(--defer-store)에서는 스토어 질의를 서빙하지 않습니다",
+        );
+    }
+
     if method == "OPTIONS" {
         return HttpResponse {
             status: 204,
@@ -5740,16 +5774,6 @@ fn handle_request_inner(
             body: Vec::new(),
             etag: None,
         };
-    }
-
-    // 빌드 모드 (#23): 스토어 의존 질의는 파생 상태를 만들지 않고 명시 거부한다.
-    // 빈 결과로 숨기지 않는다(INV-03). 워커·상태 경로는 아래로 그대로 흐른다.
-    if state.store_deferred && is_store_dependent_path(norm_path) {
-        return HttpResponse::err(
-            503,
-            "store_deferred",
-            "빌드 모드(--defer-store)에서는 스토어 질의를 서빙하지 않습니다",
-        );
     }
 
     if method == "POST" {
@@ -12828,11 +12852,12 @@ done
             now_unix_secs_f64().to_bits()
         ));
         let _cleanup = TempCleanup(dir.clone());
-        let (store_dir, _snap) = build_fixture_store_and_plane2(&dir);
+        let (store_dir, snap) = build_fixture_store_and_plane2(&dir);
 
+        // Plane 2 스냅샷을 넘겨도 빌드 모드는 보유하지 않는다 (#23).
         let st = ServeState::load_with_serve_options(
             &store_dir,
-            None,
+            Some(Plane2Backend::Snapshot(snap.clone())),
             None,
             ServeLoadOptions {
                 defer_store: Some(true),
@@ -12841,6 +12866,7 @@ done
         )
         .unwrap();
         assert!(st.store_deferred);
+        assert!(st.plane2.is_none(), "빌드 모드는 Plane 2 를 보유하지 않는다");
         assert!(st.findings.is_empty(), "빌드 모드는 발견 적재를 건너뛴다");
 
         for path in [
@@ -12848,7 +12874,17 @@ done
             "/v1/laws/law%3A001",
             "/v1/laws/law%3A001/articles",
             "/v1/cases",
+            "/v1/cases/law%3A001",
             "/v1/findings",
+            "/v1/findings/1",
+            "/v1/findings/summary",
+            "/v1/laws/law%3A001/impact",
+            "/v1/laws/law%3A001/shortest-path?from_law_id=law%3A002",
+            "/v1/laws/law%3A001/graph",
+            "/v1/laws/law%3A001/citations",
+            "/v1/laws/law%3A001/delegations",
+            "/v1/laws/law%3A001/norms",
+            "/v1/laws/law%3A001/timeline",
         ] {
             let r = handle_request(&st, "GET", path);
             assert_eq!(r.status, 503, "{path} 는 빌드 모드에서 503 이어야 한다");
@@ -12867,6 +12903,18 @@ done
         assert_eq!(r_health.status, 200);
         let health: HealthStatus = serde_json::from_slice(&r_health.body).unwrap();
         assert!(health.store_deferred);
+        assert!(
+            !health.plane2_pg_enabled,
+            "차단 중인데 Plane 2 활성으로 보고하면 안 된다"
+        );
+        // OPTIONS 도 스토어 경로는 503, 상태 경로는 204 다 (#23 계약).
+        assert_eq!(handle_request(&st, "OPTIONS", "/v1/laws").status, 503);
+        assert_eq!(handle_request(&st, "OPTIONS", "/v1/health").status, 204);
+        // metrics summary 만 봐도 빌드 모드를 알 수 있어야 한다.
+        let summary = st.build_metrics_summary();
+        assert_eq!(summary["store_deferred"], json!(true));
+        assert_eq!(summary["observability"]["store_deferred"], json!(true));
+        assert_eq!(handle_request(&st, "GET", "/v1/metrics/summary").status, 200);
         assert_eq!(handle_request(&st, "GET", "/v1/workers").status, 200);
         assert_eq!(handle_request(&st, "GET", "/v1/pipeline/status").status, 200);
         assert_eq!(handle_request(&st, "GET", "/metrics").status, 200);
@@ -12877,8 +12925,14 @@ done
 
         // 대조군: 기본 모드는 같은 스토어 질의가 200 이고, 발견을 실제로 적재하며 지표가 0 이다.
         // (적재 건너뜀 단언이 공허하지 않도록 대조군의 비어 있지 않음을 고정한다 — INV-03/10)
-        let st2 = ServeState::load(&store_dir, None, None).unwrap();
+        let st2 =
+            ServeState::load(&store_dir, Some(Plane2Backend::Snapshot(snap)), None).unwrap();
         assert!(!st2.store_deferred);
+        assert!(st2.plane2.is_some(), "대조군 기본 모드는 Plane 2 를 보유한다");
+        assert_eq!(handle_request(&st2, "OPTIONS", "/v1/laws").status, 204);
+        let summary2 = st2.build_metrics_summary();
+        assert_eq!(summary2["store_deferred"], json!(false));
+        assert_eq!(summary2["observability"]["store_deferred"], json!(false));
         assert!(
             !st2.findings.is_empty(),
             "대조군 기본 모드는 발견을 적재해야 한다"

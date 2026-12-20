@@ -1,8 +1,8 @@
 //! `klaw-serve` CLI: `#388` Part 5 읽기 전용 Plane 1 / Plane 2 HTTP 서빙 데몬 (`db/openapi.yaml`).
 
 use klaw_serve::{
-    find_default_openapi_path, serve_listener, Plane2Backend, Plane2Snapshot, ServeLoadOptions,
-    ServeState,
+    find_default_openapi_path, resolve_defer_store, serve_listener, Plane2Backend, Plane2Snapshot,
+    ServeLoadOptions, ServeState,
 };
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -112,6 +112,23 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    // 빌드 모드 판정은 Plane 2 적재보다 먼저 한다 (#23). 스냅샷 전체 적재와
+    // psql 풀 prewarm 이 먼저 일어나면 RSS 절감 목적이 부분적으로 무효화된다.
+    let deferred = match resolve_defer_store(defer_store) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("klaw-serve: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if deferred && (plane2_snap.is_some() || pg_psql.is_some()) {
+        eprintln!(
+            "klaw-serve: 빌드 모드(--defer-store)에서는 Plane 2 스냅샷 적재와 psql 풀 prewarm 을 건너뜁니다"
+        );
+        plane2_snap = None;
+        pg_psql = None;
+    }
+
     let plane2 = if let Some(sp) = plane2_snap {
         match Plane2Snapshot::load_json(&sp) {
             Ok(snap) => Some(Plane2Backend::Snapshot(snap)),
@@ -149,7 +166,7 @@ fn main() -> ExitCode {
             reviews_file: Some(resolved_reviews),
             reviews_file_explicit: reviews_explicit,
             coordinator_state_path: coord_state,
-            defer_store: defer_store.then_some(true),
+            defer_store: Some(deferred),
             ..ServeLoadOptions::default()
         },
     ) {
