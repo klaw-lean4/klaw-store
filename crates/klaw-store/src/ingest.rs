@@ -574,6 +574,37 @@ const INGEST_SRC_HASH: &str = env!("KLAW_STORE_INGEST_SRC_HASH");
 #[cfg(test)]
 thread_local! {
     static SEM_FILE_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SEM_JSON_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FORCE_UNTRUSTED_STAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(test))]
+#[inline]
+fn record_sem_json_parses(_n: usize) {}
+
+#[cfg(test)]
+#[inline]
+fn record_sem_json_parses(n: usize) {
+    if n > 0 {
+        SEM_JSON_PARSES.with(|c| c.set(c.get() + n as u64));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_untrusted_stat_for_test<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCE_UNTRUSTED_STAT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FORCE_UNTRUSTED_STAT.with(|c| {
+        let old = c.get();
+        c.set(true);
+        old
+    });
+    let _g = Guard(prev);
+    f()
 }
 
 fn is_lower_hex64(s: &str) -> bool {
@@ -603,10 +634,35 @@ fn decode_lower_hex64(s: &str) -> Option<[u8; 32]> {
 /// 길이로 본문이 바뀌고 mtime까지 복원돼도, 사용자 공간에서 되돌릴 수 없는 ctime
 /// 변화로 탐지한다. 입력 파일 읽기는 O_NOATIME으로 열어 atime 갱신이 ctime을
 /// 흔들지 않게 한다.
-type FileStatId = (u64, u64, i64, i64);
+pub(crate) type FileStatId = (u64, u64, i64, i64);
+
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn stat_has_unforgeable_ctime() -> bool {
+    cfg!(unix)
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn stat_has_unforgeable_ctime() -> bool {
+    !FORCE_UNTRUSTED_STAT.with(|f| f.get()) && cfg!(unix)
+}
+
+pub(crate) fn portable_file_stat_id(meta: &fs::Metadata) -> FileStatId {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        })
+        .unwrap_or(0);
+    (0, 0, mtime_ns, i64::try_from(meta.len()).unwrap_or(i64::MAX))
+}
 
 #[cfg(unix)]
-fn file_stat_id(meta: &fs::Metadata) -> FileStatId {
+fn unix_file_stat_id(meta: &fs::Metadata) -> FileStatId {
     use std::os::unix::fs::MetadataExt;
     (
         meta.dev(),
@@ -616,15 +672,12 @@ fn file_stat_id(meta: &fs::Metadata) -> FileStatId {
     )
 }
 
-#[cfg(not(unix))]
-fn file_stat_id(meta: &fs::Metadata) -> FileStatId {
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0);
-    (0, 0, mtime_ns, meta.len() as i64)
+pub(crate) fn file_stat_id(meta: &fs::Metadata) -> FileStatId {
+    #[cfg(unix)]
+    if stat_has_unforgeable_ctime() {
+        return unix_file_stat_id(meta);
+    }
+    portable_file_stat_id(meta)
 }
 
 /// atime을 갱신하지 않고 입력 파일을 연다(Linux O_NOATIME). 소유자가 아니어서
@@ -811,12 +864,17 @@ fn try_verified_manifest_meta(
 /// 신뢰 경계 계약(`klaw-verify#35`): 생산자(`klaw-sem`)는 모든 `.jsonl` 기록 완료 후
 /// 스트리밍 해시로 `_manifest.jsonl` 을 임시 파일에 쓰고 원자적 `rename` 으로 방출한다.
 /// 파일 추가·삭제·크기 변경·중단된 매니페스트는 디스크 목록 및 `byte_len` 대조에서 즉시 탐지된다.
+struct VerifiedDirShas {
+    entry_shas: HashMap<String, [u8; 32]>,
+    from_actual_bytes: bool,
+}
+
 fn hash_dir_with_manifest_or_fallback(
     outer: &mut Sha256,
     label_prefix: &str,
     dir: &Path,
     is_shard: bool,
-) -> Result<Option<HashMap<String, [u8; 32]>>, String> {
+) -> Result<Option<VerifiedDirShas>, String> {
     if !dir.is_dir() {
         return Ok(None);
     }
@@ -854,11 +912,15 @@ fn hash_dir_with_manifest_or_fallback(
     }
     disk_entries.sort_by(|a, b| a.0.cmp(&b.0));
     if disk_entries.is_empty() {
-        return Ok(Some(HashMap::new()));
+        return Ok(Some(VerifiedDirShas {
+            entry_shas: HashMap::new(),
+            from_actual_bytes: true,
+        }));
     }
 
     let manifest_path = dir.join("_manifest.jsonl");
-    if manifest_path.is_file() {
+    let stat_trusted_platform = stat_has_unforgeable_ctime();
+    if stat_trusted_platform && manifest_path.is_file() {
         match try_verified_manifest_meta(&manifest_path, &disk_entries, is_shard) {
             Ok(vm) => {
                 outer.update(label_prefix.as_bytes());
@@ -868,14 +930,15 @@ fn hash_dir_with_manifest_or_fallback(
                 outer.update(vm.total_bytes.to_le_bytes());
                 outer.update(vm.merkle_root.as_bytes());
                 outer.update(b"\0");
-                // 선언 해시만 믿지 않는다: 각 파일 stat 신원을 지문에 묶어, 매니페스트가
-                // 낡은 채 동일 길이로 본문이 바뀌면 지문이 달라지게 한다.
                 for (fname, _path, _len, stat) in &disk_entries {
                     outer.update(fname.as_bytes());
                     outer.update(b"\0");
                     hash_stat_id(outer, stat);
                 }
-                return Ok(Some(vm.entry_shas));
+                return Ok(Some(VerifiedDirShas {
+                    entry_shas: vm.entry_shas,
+                    from_actual_bytes: false,
+                }));
             }
             Err(reason) => {
                 eprintln!(
@@ -903,14 +966,39 @@ fn hash_dir_with_manifest_or_fallback(
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    for (fname, len, digest) in &hashed {
+    if !stat_trusted_platform && manifest_path.is_file() {
+        match try_verified_manifest_meta(&manifest_path, &disk_entries, is_shard) {
+            Ok(vm) => {
+                for (fname, _, digest) in &hashed {
+                    if vm.entry_shas.get(fname) != Some(digest) {
+                        eprintln!(
+                            "[주의] klaw-store: 비-Unix 매니페스트 선언 해시와 실바이트 불일치 탐지 (_manifest.jsonl: {fname}) — 실바이트 해시 기준으로 무효화합니다"
+                        );
+                        break;
+                    }
+                }
+            }
+            Err(reason) => {
+                eprintln!(
+                    "[주의] klaw-store: 비-Unix 매니페스트 메타 불일치 탐지 (_manifest.jsonl): {reason}"
+                );
+            }
+        }
+    }
+
+    let mut entry_shas = HashMap::with_capacity(hashed.len());
+    for (fname, len, digest) in hashed {
         let label = format!("{label_prefix}:{fname}");
         outer.update(label.as_bytes());
         outer.update(b"\0");
         outer.update(len.to_le_bytes());
         outer.update(digest);
+        entry_shas.insert(fname, digest);
     }
-    Ok(None)
+    Ok(Some(VerifiedDirShas {
+        entry_shas,
+        from_actual_bytes: true,
+    }))
 }
 
 /// 빌드 출력 루트 목록. 루트에 `state.json`/`laws_manifest.jsonl`이 있으면 그 자체가 루트이고,
@@ -992,7 +1080,7 @@ fn kind_rank(kind: &str) -> u8 {
     }
 }
 
-type VerifiedRootSemShas = Vec<Option<HashMap<String, [u8; 32]>>>;
+type VerifiedRootSemShas = Vec<Option<VerifiedDirShas>>;
 type UnitPairKey = (u8, [u8; 16]);
 
 /// 단일 루트와 다중 샤드 루트를 통합한 결정적 적재 지문 계산기 (#18).
@@ -1930,6 +2018,7 @@ pub fn ingest_build_dir_with_options(
         rel_key: String,
         path: PathBuf,
         verified_sha: Option<[u8; 32]>,
+        sha_from_actual_bytes: bool,
         stat: FileStatId,
     }
 
@@ -1958,12 +2047,16 @@ pub fn ingest_build_dir_with_options(
             }
             let rel_path = p.strip_prefix(build_out).unwrap_or(&p);
             let rel_key = rel_path.to_string_lossy().replace('\\', "/");
-            let verified_sha = vmap.and_then(|m| m.get(fname).copied());
+            let (verified_sha, sha_from_actual_bytes) = match vmap {
+                Some(vd) => (vd.entry_shas.get(fname).copied(), vd.from_actual_bytes),
+                None => (None, false),
+            };
             let stat = fs::metadata(&p).map(|m| file_stat_id(&m)).unwrap_or((0, 0, 0, 0));
             sem_cands.push(SemCandidate {
                 rel_key,
                 path: p,
                 verified_sha,
+                sha_from_actual_bytes,
                 stat,
             });
         }
@@ -2143,16 +2236,20 @@ pub fn ingest_build_dir_with_options(
         // stat 신원이 이전 세대 기록과 다르면 매니페스트 선언 해시를 신뢰하지 않는다.
         // 동일 바이트 길이 수정 + 낡은 매니페스트에서도 실제 본문을 파싱하고
         // sem_sha256을 본문에서 다시 계산한다.
-        if let Some(base) = &prev_baseline {
-            if let Some(prev_ent) = base.slices.get(&cand.rel_key) {
-                let prev_stat = (
-                    prev_ent.stat_dev,
-                    prev_ent.stat_ino,
-                    prev_ent.stat_mtime_ns,
-                    prev_ent.stat_ctime_ns,
-                );
-                if prev_stat == (0, 0, 0, 0) || prev_stat != cand.stat {
-                    cand.verified_sha = None;
+        if !cand.sha_from_actual_bytes {
+            if !stat_has_unforgeable_ctime() {
+                cand.verified_sha = None;
+            } else if let Some(base) = &prev_baseline {
+                if let Some(prev_ent) = base.slices.get(&cand.rel_key) {
+                    let prev_stat = (
+                        prev_ent.stat_dev,
+                        prev_ent.stat_ino,
+                        prev_ent.stat_mtime_ns,
+                        prev_ent.stat_ctime_ns,
+                    );
+                    if prev_stat == (0, 0, 0, 0) || prev_stat != cand.stat {
+                        cand.verified_sha = None;
+                    }
                 }
             }
         }
@@ -2188,6 +2285,7 @@ pub fn ingest_build_dir_with_options(
     if !delta_indices.is_empty() {
         SEM_FILE_OPENS.with(|c| c.set(c.get() + delta_indices.len() as u64));
     }
+    record_sem_json_parses(delta_indices.len());
     let parsed_deltas: Vec<(usize, ParsedSemSlice)> = delta_indices
         .par_iter()
         .map(|&idx| parse_one_sem_file(&sem_cands[idx]).map(|ps| (idx, ps)))
@@ -2243,6 +2341,7 @@ pub fn ingest_build_dir_with_options(
         if !takeover_indices.is_empty() {
             #[cfg(test)]
             SEM_FILE_OPENS.with(|c| c.set(c.get() + takeover_indices.len() as u64));
+            record_sem_json_parses(takeover_indices.len());
             let parsed_takeovers: Vec<(usize, ParsedSemSlice)> = takeover_indices
                 .par_iter()
                 .map(|&idx| parse_one_sem_file(&sem_cands[idx]).map(|ps| (idx, ps)))
@@ -4463,6 +4562,114 @@ mod tests {
         let fp2 = case_meta_fingerprint(&d).unwrap();
         assert_ne!(fp1, fp2, "same-length XML edit under unchanged index must change case-meta fingerprint");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn inv10_non_unix_stat_trust_boundary_rejects_restored_mtime_and_preserves_delta_slices() {
+        let write_laws_manifest = |dir: &Path, ids: &[&str]| {
+            let mut buf = String::new();
+            for id in ids {
+                buf.push_str(&format!(
+                    "{{\"kind\":\"law\",\"bare_id\":\"{id}\",\"law_id\":\"law:{id}\",\"mst\":\"m{id}\",\"effective\":\"20260101\",\"promulgated\":\"20250101\",\"sha256\":\"aa\",\"ordin_shard\":null,\"superseded\":false}}\n"
+                ));
+            }
+            fs::write(dir.join("laws_manifest.jsonl"), buf).unwrap();
+        };
+        let root = std::env::temp_dir().join(format!(
+            "klaw_store_non_unix_trust_inv10_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let multi_out = root.join("build_multi");
+        let p00 = multi_out.join("p00");
+        let p01 = multi_out.join("p01");
+        for (pdir, lid, pad_seed) in [(&p00, "10100", "A"), (&p01, "20100", "B")] {
+            fs::create_dir_all(pdir.join("sem")).unwrap();
+            fs::create_dir_all(pdir.join("shards")).unwrap();
+            write_laws_manifest(pdir, &[lid]);
+            let mut body = String::from("{\"_meta\":true,\"version\":\"v1\"}\n");
+            for idx in 1..=90u32 {
+                let text = format!(
+                    "제{idx}조 {pad_seed} 비표본 구간 검증용 정본 규범 문장 ({})",
+                    pad_seed.repeat(120)
+                );
+                body.push_str(&format!(
+                    "{{\"law\":\"{lid}\",\"art\":{},\"unit\":\"text\",\"text\":\"{text}\",\"ok\":true,\"mod\":\"OBL\"}}\n",
+                    idx * 1000
+                ));
+            }
+            fs::write(pdir.join("sem").join(format!("{lid}.jsonl")), body).unwrap();
+            sync_sem_manifest_from_disk(&pdir.join("sem"));
+        }
+
+        let target_sem = p01.join("sem/20100.jsonl");
+        let store_dir = root.join("store_untrusted");
+
+        let orig_bytes = fs::read(&target_sem).unwrap();
+        let orig_meta = fs::metadata(&target_sem).unwrap();
+        let orig_modified = orig_meta.modified().unwrap();
+        let orig_portable_stat = portable_file_stat_id(&orig_meta);
+        let edited_bytes = String::from_utf8(orig_bytes.clone())
+            .unwrap()
+            .replacen("\"mod\":\"OBL\"", "\"mod\":\"PRO\"", 1)
+            .into_bytes();
+        assert_eq!(orig_bytes.len(), edited_bytes.len());
+        fs::write(&target_sem, &edited_bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(&target_sem)
+            .unwrap()
+            .set_modified(orig_modified)
+            .unwrap();
+        let restored_portable_stat = portable_file_stat_id(&fs::metadata(&target_sem).unwrap());
+        assert_eq!(orig_portable_stat, restored_portable_stat);
+        fs::write(&target_sem, &orig_bytes).unwrap();
+        sync_sem_manifest_from_disk(&p01.join("sem"));
+
+        with_untrusted_stat_for_test(|| {
+            assert!(!stat_has_unforgeable_ctime());
+            SEM_JSON_PARSES.with(|c| c.set(0));
+            let v1 = ingest_build_dir_with_kind(&multi_out, &store_dir, Some("2026-12-20"), Some("ordin")).unwrap();
+            assert_eq!(v1.version, 1);
+            assert_eq!(SEM_JSON_PARSES.with(|c| c.get()), 2);
+
+            SEM_JSON_PARSES.with(|c| c.set(0));
+            let v1_warm = ingest_build_dir_with_kind(&multi_out, &store_dir, Some("2026-12-20"), Some("ordin")).unwrap();
+            assert_eq!(v1_warm.version, 1);
+            assert_eq!(SEM_JSON_PARSES.with(|c| c.get()), 0);
+
+            let m0 = fs::metadata(&target_sem).unwrap().modified().unwrap();
+            fs::write(&target_sem, &edited_bytes).unwrap();
+            File::options().write(true).open(&target_sem).unwrap().set_modified(m0).unwrap();
+
+            SEM_JSON_PARSES.with(|c| c.set(0));
+            let v2_delta = ingest_build_dir_with_kind(&multi_out, &store_dir, Some("2026-12-20"), Some("ordin")).unwrap();
+            assert_eq!(v2_delta.version, 2);
+            assert_eq!(SEM_JSON_PARSES.with(|c| c.get()), 1);
+            let cold2_dir = root.join("store_cold2");
+            let v2_cold = ingest_build_dir_with_kind(&multi_out, &cold2_dir, Some("2026-12-20"), Some("ordin")).unwrap();
+            assert_manifest_hashes_zero_diff(&v2_delta, &v2_cold, "non-Unix stale-manifest restored-mtime delta vs cold");
+            crate::manifest::verify_store(&store_dir).unwrap();
+
+            let surf_v2 = store_dir.join(v2_delta.unit_surfaces_file.as_ref().unwrap());
+            let mut surf_bytes = fs::read(&surf_v2).unwrap();
+            assert!(surf_bytes.len() > 16 * 1024);
+            let surf_mtime = fs::metadata(&surf_v2).unwrap().modified().unwrap();
+            surf_bytes[6000] ^= 0x01;
+            fs::write(&surf_v2, &surf_bytes).unwrap();
+            File::options().write(true).open(&surf_v2).unwrap().set_modified(surf_mtime).unwrap();
+
+            let (_, pm_file, pm_bytes) = load_current_manifest_raw(&store_dir).unwrap();
+            assert!(seal::check_seal(&store_dir, v2_delta.version, &pm_file, &v2_delta, &pm_bytes).is_err());
+            let v3_healed = ingest_build_dir_with_kind(&multi_out, &store_dir, Some("2026-12-20"), Some("ordin")).unwrap();
+            assert_eq!(v3_healed.version, 3);
+            assert_manifest_hashes_zero_diff(&v3_healed, &v2_cold, "non-Unix mid-file seal corruption self-heal vs cold");
+            crate::manifest::verify_store(&store_dir).unwrap();
+        });
+
+        #[cfg(unix)]
+        assert!(stat_has_unforgeable_ctime());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
