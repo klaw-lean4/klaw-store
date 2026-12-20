@@ -12,7 +12,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 pub const LAW_SLICES_MAGIC: &[u8; 8] = b"KLWSLIC1";
-/// v2: 엔트리마다 원본 sem 파일의 stat 신원(dev/ino/mtime_ns/size)을 기록한다.
+/// v2: 엔트리마다 원본 sem 파일의 stat 신원(dev/ino/mtime_ns/ctime_ns)을 기록한다.
 /// 매니페스트가 낡은 채 동일 바이트 길이로 본문이 바뀌어도 stat 신원 불일치로 탐지해
 /// 승계를 차단하기 위함이다. v1 색인은 읽을 수 있으나 신원이 없어 승계에 쓰지 않는다.
 pub const LAW_SLICES_VERSION: u32 = 2;
@@ -46,7 +46,7 @@ pub struct LawSliceEntry {
     pub stat_dev: u64,
     pub stat_ino: u64,
     pub stat_mtime_ns: i64,
-    pub stat_size: i64,
+    pub stat_ctime_ns: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,7 +185,7 @@ impl LawSliceIndex {
                 .map_err(|e| e.to_string())?;
             hw.write_all(&e.stat_mtime_ns.to_le_bytes())
                 .map_err(|e| e.to_string())?;
-            hw.write_all(&e.stat_size.to_le_bytes())
+            hw.write_all(&e.stat_ctime_ns.to_le_bytes())
                 .map_err(|e| e.to_string())?;
 
             let b_cnt = u16::try_from(e.law_bindings.len())
@@ -333,7 +333,7 @@ impl LawSliceIndex {
             let unit_count = read_u32(&mut cur)?;
             let surf_offset = read_u64(&mut cur)?;
             let surf_len = read_u64(&mut cur)?;
-            let (stat_dev, stat_ino, stat_mtime_ns, stat_size) = if ver >= 2 {
+            let (stat_dev, stat_ino, stat_mtime_ns, stat_ctime_ns) = if ver >= 2 {
                 (
                     read_u64(&mut cur)?,
                     read_u64(&mut cur)?,
@@ -425,7 +425,7 @@ impl LawSliceIndex {
                 stat_dev,
                 stat_ino,
                 stat_mtime_ns,
-                stat_size,
+                stat_ctime_ns,
             });
         }
 
@@ -524,7 +524,7 @@ mod tests {
                 stat_dev: 7,
                 stat_ino: 42,
                 stat_mtime_ns: 123_456_789,
-                stat_size: 987_654_321,
+                stat_ctime_ns: 987_654_321,
             },
             LawSliceEntry {
                 rel_key: "sem/000200.jsonl".into(),
@@ -539,7 +539,7 @@ mod tests {
                 stat_dev: 7,
                 stat_ino: 43,
                 stat_mtime_ns: 123_456_790,
-                stat_size: 987_654_322,
+                stat_ctime_ns: 987_654_322,
             },
         ];
         let (fname, _sha) = LawSliceIndex::write_to_store(&dir, "v1", &entries).unwrap();

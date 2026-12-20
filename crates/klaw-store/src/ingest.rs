@@ -250,7 +250,7 @@ fn case_meta_fingerprint(meta_dir: &Path) -> Result<String, String> {
         let digests: Vec<(String, u64, [u8; 32])> = xmls
             .par_iter()
             .map(|(nm, xp)| -> Result<(String, u64, [u8; 32]), String> {
-                let mut f = File::open(xp).map_err(|e| format!("{}: {e}", xp.display()))?;
+                let mut f = open_input(xp).map_err(|e| format!("{}: {e}", xp.display()))?;
                 let mut inner = Sha256::new();
                 let len = std::io::copy(&mut f, &mut inner)
                     .map_err(|e| format!("{}: {e}", xp.display()))?;
@@ -537,7 +537,7 @@ fn read_jsonl_for_each(path: &Path, mut f: impl FnMut(Value) -> Result<(), Strin
     if !path.is_file() {
         return Ok(());
     }
-    let fh = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let fh = open_input(path).map_err(|e| format!("{}: {e}", path.display()))?;
     for ln in BufReader::new(fh).lines() {
         let ln = ln.map_err(|e| format!("{}: {e}", path.display()))?;
         let t = ln.trim();
@@ -551,7 +551,7 @@ fn read_jsonl_for_each(path: &Path, mut f: impl FnMut(Value) -> Result<(), Strin
 }
 
 fn hash_file_into(outer: &mut Sha256, label: &str, path: &Path) -> Result<(), String> {
-    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut f = open_input(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     let mut inner = Sha256::new();
     std::io::copy(&mut f, &mut inner).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -599,9 +599,10 @@ fn decode_lower_hex64(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// 파일 stat 신원(dev, ino, mtime_ns, size). 매니페스트가 낡은 채 동일 바이트
-/// 길이로 본문이 바뀌어도 mtime 변화로 탐지한다. ctime은 읽기(atime 갱신)만으로도
-/// 바뀌어 지문이 불안정해지므로 쓰지 않는다.
+/// 파일 stat 신원(dev, ino, mtime_ns, ctime_ns). 매니페스트가 낡은 채 동일 바이트
+/// 길이로 본문이 바뀌고 mtime까지 복원돼도, 사용자 공간에서 되돌릴 수 없는 ctime
+/// 변화로 탐지한다. 입력 파일 읽기는 O_NOATIME으로 열어 atime 갱신이 ctime을
+/// 흔들지 않게 한다.
 type FileStatId = (u64, u64, i64, i64);
 
 #[cfg(unix)]
@@ -611,13 +612,39 @@ fn file_stat_id(meta: &fs::Metadata) -> FileStatId {
         meta.dev(),
         meta.ino(),
         meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec()),
-        meta.len() as i64,
+        meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec()),
     )
 }
 
 #[cfg(not(unix))]
-fn file_stat_id(_meta: &fs::Metadata) -> FileStatId {
-    (0, 0, 0, 0)
+fn file_stat_id(meta: &fs::Metadata) -> FileStatId {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    (0, 0, mtime_ns, meta.len() as i64)
+}
+
+/// atime을 갱신하지 않고 입력 파일을 연다(Linux O_NOATIME). 소유자가 아니어서
+/// 거부되면 일반 열기로 폴백한다.
+fn open_input(path: &Path) -> std::io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOATIME: i32 = 0o1_000_000;
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOATIME)
+            .open(path)
+        {
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
+        }
+    }
+    File::open(path)
 }
 
 fn hash_stat_id(h: &mut Sha256, stat: &FileStatId) {
@@ -865,7 +892,7 @@ fn hash_dir_with_manifest_or_fallback(
     let hashed: Vec<(String, u64, [u8; 32])> = disk_entries
         .par_iter()
         .map(|(fname, fp, _, _)| -> Result<(String, u64, [u8; 32]), String> {
-            let mut f = File::open(fp).map_err(|e| format!("{}: {e}", fp.display()))?;
+            let mut f = open_input(fp).map_err(|e| format!("{}: {e}", fp.display()))?;
             let mut inner = Sha256::new();
             let len = std::io::copy(&mut f, &mut inner)
                 .map_err(|e| format!("{}: {e}", fp.display()))?;
@@ -1961,8 +1988,14 @@ pub fn ingest_build_dir_with_options(
 
     let parse_one_sem_file =
         |cand: &SemCandidate| -> Result<ParsedSemSlice, String> {
-            let raw_bytes =
-                fs::read(&cand.path).map_err(|e| format!("{}: {e}", cand.path.display()))?;
+            let raw_bytes = {
+                use std::io::Read as _;
+                let mut buf = Vec::new();
+                open_input(&cand.path)
+                    .and_then(|mut f| f.read_to_end(&mut buf))
+                    .map_err(|e| format!("{}: {e}", cand.path.display()))?;
+                buf
+            };
             // 파싱하는 파일은 본문을 이미 읽었으므로 선언 해시를 믿지 않고 실제 해시를 기록한다.
             let sem_sha256 = {
                 let d = Sha256::digest(&raw_bytes);
@@ -2116,7 +2149,7 @@ pub fn ingest_build_dir_with_options(
                     prev_ent.stat_dev,
                     prev_ent.stat_ino,
                     prev_ent.stat_mtime_ns,
-                    prev_ent.stat_size,
+                    prev_ent.stat_ctime_ns,
                 );
                 if prev_stat == (0, 0, 0, 0) || prev_stat != cand.stat {
                     cand.verified_sha = None;
@@ -2296,7 +2329,7 @@ pub fn ingest_build_dir_with_options(
                     stat_dev: sem_cands[idx].stat.0,
                     stat_ino: sem_cands[idx].stat.1,
                     stat_mtime_ns: sem_cands[idx].stat.2,
-                    stat_size: sem_cands[idx].stat.3,
+                    stat_ctime_ns: sem_cands[idx].stat.3,
                 });
             }
             ResolvedSlice::Parsed(ps) => {
@@ -2357,7 +2390,7 @@ pub fn ingest_build_dir_with_options(
                     stat_dev: sem_cands[idx].stat.0,
                     stat_ino: sem_cands[idx].stat.1,
                     stat_mtime_ns: sem_cands[idx].stat.2,
-                    stat_size: sem_cands[idx].stat.3,
+                    stat_ctime_ns: sem_cands[idx].stat.3,
                 });
             }
         }
@@ -4376,11 +4409,28 @@ mod tests {
         // [양성 대조 8: 매니페스트 미갱신 + 동일 바이트 길이 수정도 stat 신원으로 탐지]
         // p01 sem 본문만 OBL->PRO(동일 길이)로 바꾸고 _manifest.jsonl은 낡은 채 둔다.
         // 지문이 달라져 새 세대가 커밋되고, 수정 파일 1개만 파싱하며 콜드와 0-Diff여야 한다.
+        #[cfg(unix)]
+        let orig_mtime = {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::metadata(p01.join("sem/20100.jsonl")).unwrap();
+            (m.mtime(), m.mtime_nsec())
+        };
         fs::write(
             p01.join("sem/20100.jsonl"),
             "{\"_meta\":true,\"version\":\"v1\"}\n{\"law\":\"20100\",\"art\":1000,\"unit\":\"text\",\"text\":\"샤드 조항 본문.\",\"ok\":true,\"mod\":\"OBL\"}\n",
         )
         .unwrap();
+        // mtime까지 원래 값으로 복원해도 ctime 변화로 탐지돼야 한다.
+        #[cfg(unix)]
+        {
+            let stamp = format!("@{}.{:09}", orig_mtime.0, orig_mtime.1);
+            let st = std::process::Command::new("touch")
+                .args(["-d", &stamp])
+                .arg(p01.join("sem/20100.jsonl"))
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
         SEM_FILE_OPENS.with(|c| c.set(0));
         let mv5_stale = ingest_build_dir_with_kind(&multi_out, &m_store_delta, Some("2026-12-20"), Some("ordin")).unwrap();
         assert_eq!(mv5_stale.version, 5, "same-length edit under stale manifest must commit a new generation");
