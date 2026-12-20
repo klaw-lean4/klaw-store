@@ -599,6 +599,34 @@ fn decode_lower_hex64(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// 파일 stat 신원(dev, ino, mtime_ns, size). 매니페스트가 낡은 채 동일 바이트
+/// 길이로 본문이 바뀌어도 mtime 변화로 탐지한다. ctime은 읽기(atime 갱신)만으로도
+/// 바뀌어 지문이 불안정해지므로 쓰지 않는다.
+type FileStatId = (u64, u64, i64, i64);
+
+#[cfg(unix)]
+fn file_stat_id(meta: &fs::Metadata) -> FileStatId {
+    use std::os::unix::fs::MetadataExt;
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec()),
+        meta.len() as i64,
+    )
+}
+
+#[cfg(not(unix))]
+fn file_stat_id(_meta: &fs::Metadata) -> FileStatId {
+    (0, 0, 0, 0)
+}
+
+fn hash_stat_id(h: &mut Sha256, stat: &FileStatId) {
+    h.update(stat.0.to_le_bytes());
+    h.update(stat.1.to_le_bytes());
+    h.update(stat.2.to_le_bytes());
+    h.update(stat.3.to_le_bytes());
+}
+
 struct VerifiedDirManifest {
     merkle_root: String,
     count: u64,
@@ -609,7 +637,7 @@ struct VerifiedDirManifest {
 
 fn try_verified_manifest_meta(
     manifest_path: &Path,
-    disk_entries: &[(String, PathBuf, u64)],
+    disk_entries: &[(String, PathBuf, u64, FileStatId)],
     is_shard: bool,
 ) -> Result<VerifiedDirManifest, String> {
     let raw = fs::read_to_string(manifest_path)
@@ -664,7 +692,7 @@ fn try_verified_manifest_meta(
         let Some(sha_bytes) = decode_lower_hex64(sha_str) else {
             return Err(format!("{}행 해시 형식 오류 ({expected_fname})", idx + 1));
         };
-        let (disk_fname, _disk_path, disk_len) = &disk_entries[idx];
+        let (disk_fname, _disk_path, disk_len, _disk_stat) = &disk_entries[idx];
         if disk_fname != &expected_fname {
             return Err(format!(
                 "{}행 파일 집합 불일치 (디스크={disk_fname}, 매니페스트={expected_fname})",
@@ -765,7 +793,7 @@ fn hash_dir_with_manifest_or_fallback(
     if !dir.is_dir() {
         return Ok(None);
     }
-    let mut disk_entries: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut disk_entries: Vec<(String, PathBuf, u64, FileStatId)> = Vec::new();
     let rd = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for ent_res in rd {
         let ent = ent_res.map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -794,7 +822,7 @@ fn hash_dir_with_manifest_or_fallback(
             !fname.starts_with('_')
         };
         if keep {
-            disk_entries.push((fname, p, meta.len()));
+            disk_entries.push((fname, p, meta.len(), file_stat_id(&meta)));
         }
     }
     disk_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -813,6 +841,13 @@ fn hash_dir_with_manifest_or_fallback(
                 outer.update(vm.total_bytes.to_le_bytes());
                 outer.update(vm.merkle_root.as_bytes());
                 outer.update(b"\0");
+                // 선언 해시만 믿지 않는다: 각 파일 stat 신원을 지문에 묶어, 매니페스트가
+                // 낡은 채 동일 길이로 본문이 바뀌면 지문이 달라지게 한다.
+                for (fname, _path, _len, stat) in &disk_entries {
+                    outer.update(fname.as_bytes());
+                    outer.update(b"\0");
+                    hash_stat_id(outer, stat);
+                }
                 return Ok(Some(vm.entry_shas));
             }
             Err(reason) => {
@@ -829,7 +864,7 @@ fn hash_dir_with_manifest_or_fallback(
     }
     let hashed: Vec<(String, u64, [u8; 32])> = disk_entries
         .par_iter()
-        .map(|(fname, fp, _)| -> Result<(String, u64, [u8; 32]), String> {
+        .map(|(fname, fp, _, _)| -> Result<(String, u64, [u8; 32]), String> {
             let mut f = File::open(fp).map_err(|e| format!("{}: {e}", fp.display()))?;
             let mut inner = Sha256::new();
             let len = std::io::copy(&mut f, &mut inner)
@@ -1868,6 +1903,7 @@ pub fn ingest_build_dir_with_options(
         rel_key: String,
         path: PathBuf,
         verified_sha: Option<[u8; 32]>,
+        stat: FileStatId,
     }
 
     let mut sem_cands: Vec<SemCandidate> = Vec::new();
@@ -1896,10 +1932,12 @@ pub fn ingest_build_dir_with_options(
             let rel_path = p.strip_prefix(build_out).unwrap_or(&p);
             let rel_key = rel_path.to_string_lossy().replace('\\', "/");
             let verified_sha = vmap.and_then(|m| m.get(fname).copied());
+            let stat = fs::metadata(&p).map(|m| file_stat_id(&m)).unwrap_or((0, 0, 0, 0));
             sem_cands.push(SemCandidate {
                 rel_key,
                 path: p,
                 verified_sha,
+                stat,
             });
         }
     }
@@ -1925,14 +1963,12 @@ pub fn ingest_build_dir_with_options(
         |cand: &SemCandidate| -> Result<ParsedSemSlice, String> {
             let raw_bytes =
                 fs::read(&cand.path).map_err(|e| format!("{}: {e}", cand.path.display()))?;
-            let sem_sha256 = match cand.verified_sha {
-                Some(s) => s,
-                None => {
-                    let d = Sha256::digest(&raw_bytes);
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(&d);
-                    arr
-                }
+            // 파싱하는 파일은 본문을 이미 읽었으므로 선언 해시를 믿지 않고 실제 해시를 기록한다.
+            let sem_sha256 = {
+                let d = Sha256::digest(&raw_bytes);
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&d);
+                arr
             };
             let content = std::str::from_utf8(&raw_bytes)
                 .map_err(|e| format!("{}: {e}", cand.path.display()))?;
@@ -2070,7 +2106,23 @@ pub fn ingest_build_dir_with_options(
 
     let mut plans: Vec<SlicePlan> = Vec::with_capacity(sem_cands.len());
     let mut delta_indices: Vec<usize> = Vec::new();
-    for (idx, cand) in sem_cands.iter().enumerate() {
+    for (idx, cand) in sem_cands.iter_mut().enumerate() {
+        // stat 신원이 이전 세대 기록과 다르면 매니페스트 선언 해시를 신뢰하지 않는다.
+        // 동일 바이트 길이 수정 + 낡은 매니페스트에서도 실제 본문을 파싱하고
+        // sem_sha256을 본문에서 다시 계산한다.
+        if let Some(base) = &prev_baseline {
+            if let Some(prev_ent) = base.slices.get(&cand.rel_key) {
+                let prev_stat = (
+                    prev_ent.stat_dev,
+                    prev_ent.stat_ino,
+                    prev_ent.stat_mtime_ns,
+                    prev_ent.stat_size,
+                );
+                if prev_stat == (0, 0, 0, 0) || prev_stat != cand.stat {
+                    cand.verified_sha = None;
+                }
+            }
+        }
         let inherited = match (&prev_baseline, cand.verified_sha) {
             (Some(base), Some(cur_sha)) => base.slices.get(&cand.rel_key).and_then(|prev_ent| {
                 let end_u = (prev_ent.unit_start as usize).checked_add(prev_ent.unit_count as usize)?;
@@ -2241,6 +2293,10 @@ pub fn ingest_build_dir_with_options(
                     law_bindings: prev_ent.law_bindings,
                     art_tuples: prev_ent.art_tuples,
                     unique_keys,
+                    stat_dev: sem_cands[idx].stat.0,
+                    stat_ino: sem_cands[idx].stat.1,
+                    stat_mtime_ns: sem_cands[idx].stat.2,
+                    stat_size: sem_cands[idx].stat.3,
                 });
             }
             ResolvedSlice::Parsed(ps) => {
@@ -2298,6 +2354,10 @@ pub fn ingest_build_dir_with_options(
                     law_bindings: ps.law_bindings,
                     art_tuples: ps.art_tuples,
                     unique_keys,
+                    stat_dev: sem_cands[idx].stat.0,
+                    stat_ino: sem_cands[idx].stat.1,
+                    stat_mtime_ns: sem_cands[idx].stat.2,
+                    stat_size: sem_cands[idx].stat.3,
                 });
             }
         }
@@ -4134,7 +4194,7 @@ mod tests {
                 mbody.push_str(&format!(
                     "{{\"law_id\":\"{lid}\",\"sem_sha256\":\"{sha64}\",\"rows\":10,\"byte_len\":512}}\n"
                 ));
-                disk_entries.push((fname.clone(), PathBuf::from(fname), 512u64));
+                disk_entries.push((fname.clone(), PathBuf::from(fname), 512u64, (0, 0, 0, 0)));
             }
             let d = merkle.finalize();
             let mut rhex = String::with_capacity(64);
@@ -4311,6 +4371,27 @@ mod tests {
         let mv4_healed = ingest_build_dir_with_kind(&multi_out, &m_store_delta, Some("2026-12-20"), Some("ordin")).unwrap();
         assert_eq!(mv4_healed.version, 4, "corrupted artifact under unchanged input must not early-return");
         assert_manifest_hashes_zero_diff(&mv4_healed, &mv3_cold, "no-op corruption self-heal vs cold");
+        crate::manifest::verify_store(&m_store_delta).unwrap();
+
+        // [양성 대조 8: 매니페스트 미갱신 + 동일 바이트 길이 수정도 stat 신원으로 탐지]
+        // p01 sem 본문만 OBL->PRO(동일 길이)로 바꾸고 _manifest.jsonl은 낡은 채 둔다.
+        // 지문이 달라져 새 세대가 커밋되고, 수정 파일 1개만 파싱하며 콜드와 0-Diff여야 한다.
+        fs::write(
+            p01.join("sem/20100.jsonl"),
+            "{\"_meta\":true,\"version\":\"v1\"}\n{\"law\":\"20100\",\"art\":1000,\"unit\":\"text\",\"text\":\"샤드 조항 본문.\",\"ok\":true,\"mod\":\"OBL\"}\n",
+        )
+        .unwrap();
+        SEM_FILE_OPENS.with(|c| c.set(0));
+        let mv5_stale = ingest_build_dir_with_kind(&multi_out, &m_store_delta, Some("2026-12-20"), Some("ordin")).unwrap();
+        assert_eq!(mv5_stale.version, 5, "same-length edit under stale manifest must commit a new generation");
+        assert_eq!(
+            SEM_FILE_OPENS.with(|c| c.get()),
+            1,
+            "stale-manifest same-length edit must parse only the edited sem file"
+        );
+        let m_cold5_dir = root.join("multi_store_cold5");
+        let mv5_cold = ingest_build_dir_with_kind(&multi_out, &m_cold5_dir, Some("2026-12-20"), Some("ordin")).unwrap();
+        assert_manifest_hashes_zero_diff(&mv5_stale, &mv5_cold, "stale manifest same-length edit vs cold");
         crate::manifest::verify_store(&m_store_delta).unwrap();
 
         let _ = fs::remove_dir_all(&root);

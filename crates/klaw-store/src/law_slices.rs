@@ -12,7 +12,10 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 pub const LAW_SLICES_MAGIC: &[u8; 8] = b"KLWSLIC1";
-pub const LAW_SLICES_VERSION: u32 = 1;
+/// v2: 엔트리마다 원본 sem 파일의 stat 신원(dev/ino/mtime_ns/size)을 기록한다.
+/// 매니페스트가 낡은 채 동일 바이트 길이로 본문이 바뀌어도 stat 신원 불일치로 탐지해
+/// 승계를 차단하기 위함이다. v1 색인은 읽을 수 있으나 신원이 없어 승계에 쓰지 않는다.
+pub const LAW_SLICES_VERSION: u32 = 2;
 pub const LAW_SLICES_HEADER_LEN: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +42,11 @@ pub struct LawSliceEntry {
     pub art_tuples: Vec<(u16, u32, u16)>,
     /// 파일 내 최초 등장 순서를 유지한 고유 `(mode_bit, digest)` 및 세대 승자 플래그.
     pub unique_keys: Vec<LawSliceKeyEntry>,
+    /// 원본 sem 파일 stat 신원(v2). 전부 0이면 미기록(v1)으로 승계 불가.
+    pub stat_dev: u64,
+    pub stat_ino: u64,
+    pub stat_mtime_ns: i64,
+    pub stat_size: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +96,7 @@ impl LawSliceIndex {
             return Err("law_slices.idx 매직 헤더 불일치".into());
         }
         let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-        if ver != LAW_SLICES_VERSION {
+        if ver != 1 && ver != LAW_SLICES_VERSION {
             return Err(format!("지원하지 않는 law_slices.idx 버전: {ver}"));
         }
         let slice_count = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
@@ -171,6 +179,14 @@ impl LawSliceIndex {
                 .map_err(|e| e.to_string())?;
             hw.write_all(&e.surf_len.to_le_bytes())
                 .map_err(|e| e.to_string())?;
+            hw.write_all(&e.stat_dev.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            hw.write_all(&e.stat_ino.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            hw.write_all(&e.stat_mtime_ns.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            hw.write_all(&e.stat_size.to_le_bytes())
+                .map_err(|e| e.to_string())?;
 
             let b_cnt = u16::try_from(e.law_bindings.len())
                 .map_err(|_| format!("law_bindings 개수 > u16::MAX: {}", e.rel_key))?;
@@ -240,7 +256,7 @@ impl LawSliceIndex {
             return Err("law_slices.idx 매직 헤더 불일치".into());
         }
         let ver = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-        if ver != LAW_SLICES_VERSION {
+        if ver != 1 && ver != LAW_SLICES_VERSION {
             return Err(format!("지원하지 않는 law_slices.idx 버전: {ver}"));
         }
         let slice_count = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
@@ -250,7 +266,7 @@ impl LawSliceIndex {
 
         let mut cur = LAW_SLICES_HEADER_LEN;
         // 각 엔트리 최소 크기(rel_key 2+1 + sha 32 + u32*2 + u64*2 + bindings 2 + arts 4 + keys 4 = 69B)로 OOM 방지
-        if slice_count.saturating_mul(69) > data.len() - cur {
+        if slice_count.saturating_mul(if ver >= 2 { 101 } else { 69 }) > data.len() - cur {
             return Err("law_slices.idx 엔트리 개수 대비 파일 크기 부족".into());
         }
 
@@ -317,6 +333,16 @@ impl LawSliceIndex {
             let unit_count = read_u32(&mut cur)?;
             let surf_offset = read_u64(&mut cur)?;
             let surf_len = read_u64(&mut cur)?;
+            let (stat_dev, stat_ino, stat_mtime_ns, stat_size) = if ver >= 2 {
+                (
+                    read_u64(&mut cur)?,
+                    read_u64(&mut cur)?,
+                    read_u64(&mut cur)? as i64,
+                    read_u64(&mut cur)? as i64,
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
             if unit_start != expected_unit_start {
                 return Err("law_slices.idx unit_start 불연속".into());
             }
@@ -396,6 +422,10 @@ impl LawSliceIndex {
                 law_bindings,
                 art_tuples,
                 unique_keys,
+                stat_dev,
+                stat_ino,
+                stat_mtime_ns,
+                stat_size,
             });
         }
 
@@ -491,6 +521,10 @@ mod tests {
                     digest: [0xaa; 16],
                     was_winner_in_gen: true,
                 }],
+                stat_dev: 7,
+                stat_ino: 42,
+                stat_mtime_ns: 123_456_789,
+                stat_size: 987_654_321,
             },
             LawSliceEntry {
                 rel_key: "sem/000200.jsonl".into(),
@@ -502,6 +536,10 @@ mod tests {
                 law_bindings: Vec::new(),
                 art_tuples: Vec::new(),
                 unique_keys: Vec::new(),
+                stat_dev: 7,
+                stat_ino: 43,
+                stat_mtime_ns: 123_456_790,
+                stat_size: 987_654_322,
             },
         ];
         let (fname, _sha) = LawSliceIndex::write_to_store(&dir, "v1", &entries).unwrap();
