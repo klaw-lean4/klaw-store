@@ -217,20 +217,19 @@ fn collect_case_meta_with_jobs(meta_dir: &Path, jobs: usize) -> Result<Vec<Store
     Ok(by_id.into_values().collect())
 }
 
-/// 판례 메타데이터 입력 지문: 목록 파일(`manifest.jsonl`/`catalog.jsonl`) 우선 해시,
-/// 둘 다 없으면 실제 스캔 디렉터리의 정렬된 `*.xml` 내용을 해시한다.
+/// 판례 메타데이터 입력 지문: 목록 파일(`manifest.jsonl`/`catalog.jsonl`)과 실제 수집 대상
+/// `*.xml` 내용을 모두 해시한다. 목록 파일이 그대로여도 XML 본문이 바뀌면 지문이 달라져야
+/// 하므로(과소 무효화 금지), 목록 존재를 이유로 XML 해시를 생략하지 않는다.
 fn case_meta_fingerprint(meta_dir: &Path) -> Result<String, String> {
     let mut h = Sha256::new();
     h.update(b"case_meta\0");
-    let mut hashed_index = false;
     for rel in ["manifest.jsonl", "catalog.jsonl"] {
         let p = meta_dir.join(rel);
         if p.is_file() {
             hash_file_into(&mut h, &format!("case_meta:{rel}"), &p)?;
-            hashed_index = true;
         }
     }
-    if !hashed_index && meta_dir.is_dir() {
+    if meta_dir.is_dir() {
         let body_dir = meta_dir.join("body");
         let scan_dir = if body_dir.is_dir() {
             body_dir
@@ -247,8 +246,25 @@ fn case_meta_fingerprint(meta_dir: &Path) -> Result<String, String> {
             }
         }
         xmls.sort_by(|a, b| a.0.cmp(&b.0));
-        for (nm, xp) in xmls {
-            hash_file_into(&mut h, &format!("case_meta:xml:{nm}"), &xp)?;
+        // 실코퍼스 XML이 16만 개 이상이라 병렬 해싱하되 결합 순서는 정렬 순서를 유지한다.
+        let digests: Vec<(String, u64, [u8; 32])> = xmls
+            .par_iter()
+            .map(|(nm, xp)| -> Result<(String, u64, [u8; 32]), String> {
+                let mut f = File::open(xp).map_err(|e| format!("{}: {e}", xp.display()))?;
+                let mut inner = Sha256::new();
+                let len = std::io::copy(&mut f, &mut inner)
+                    .map_err(|e| format!("{}: {e}", xp.display()))?;
+                let d = inner.finalize();
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&d);
+                Ok((nm.clone(), len, arr))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        for (nm, len, digest) in &digests {
+            h.update(format!("case_meta:xml:{nm}").as_bytes());
+            h.update(b"\0");
+            h.update(len.to_le_bytes());
+            h.update(digest);
         }
     }
     let d = h.finalize();
@@ -1160,11 +1176,15 @@ pub fn ingest_build_dir_with_options(
         kind_override,
         case_meta_dir,
     )?;
-    if let Ok(prev) = load_current_manifest(store_dir) {
+    if let Ok((prev, prev_file, prev_bytes)) = load_current_manifest_raw(store_dir) {
         if prev.laws_count > 0
             && prev.ingest_fingerprint.as_deref() == Some(ingest_fp.as_str())
             && prev.snap_date == snap_date
             && manifest_artifacts_exist(store_dir, &prev)
+            // 존재성만으로 무변경 반환하면 손상된 산출물이 그대로 남는다(INV-07).
+            // 빠른 seal 검증(stat 신원+표본 해시)을 통과할 때만 반환하고, 실패하면
+            // 아래 전수 적재로 자기치유한다.
+            && seal::check_seal(store_dir, prev.version, &prev_file, &prev, &prev_bytes).is_ok()
         {
             return Ok(prev);
         }
@@ -2525,10 +2545,11 @@ pub fn merge_sub_stores(
     }
     let merge_fp = compute_merge_fingerprint(&sub_manifest_bytes, out_store, &snap_date)?;
     drop(sub_manifest_bytes);
-    if let Ok(prev) = load_current_manifest(out_store) {
+    if let Ok((prev, prev_file, prev_bytes)) = load_current_manifest_raw(out_store) {
         if prev.ingest_fingerprint.as_ref() == Some(&merge_fp)
             && prev.snap_date == snap_date
             && manifest_artifacts_exist(out_store, &prev)
+            && seal::check_seal(out_store, prev.version, &prev_file, &prev, &prev_bytes).is_ok()
         {
             return Ok(prev);
         }
@@ -4284,7 +4305,33 @@ mod tests {
         assert_manifest_hashes_zero_diff(&mv3_full, &mv3_cold, "stale code hash full parse vs cold");
         crate::manifest::verify_store(&m_store_delta).unwrap();
 
+        // [음성 대조 7: 입력 무변경 + 산출물 손상 시 no-op 반환 금지, 자기치유 재적재 (INV-07)]
+        let surf_v3 = m_store_delta.join(mv3_full.unit_surfaces_file.as_ref().unwrap());
+        fs::write(&surf_v3, b"corrupted_same_input\n").unwrap();
+        let mv4_healed = ingest_build_dir_with_kind(&multi_out, &m_store_delta, Some("2026-12-20"), Some("ordin")).unwrap();
+        assert_eq!(mv4_healed.version, 4, "corrupted artifact under unchanged input must not early-return");
+        assert_manifest_hashes_zero_diff(&mv4_healed, &mv3_cold, "no-op corruption self-heal vs cold");
+        crate::manifest::verify_store(&m_store_delta).unwrap();
+
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_case_meta_fingerprint_covers_xml_under_unchanged_index() {
+        let d = std::env::temp_dir().join(format!("klaw_case_meta_fp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("body")).unwrap();
+        fs::write(d.join("manifest.jsonl"), "{\"id\":\"1\"}\n").unwrap();
+        let xml_v1 = "<PrecService><판례정보일련번호>1</판례정보일련번호><사건명>가나다</사건명></PrecService>";
+        fs::write(d.join("body/1.xml"), xml_v1).unwrap();
+        let fp1 = case_meta_fingerprint(&d).unwrap();
+        // 목록 파일 무변경 + XML 동일 바이트 길이 수정 -> 지문 갱신 필수
+        let xml_v2 = "<PrecService><판례정보일련번호>1</판례정보일련번호><사건명>라마바</사건명></PrecService>";
+        assert_eq!(xml_v1.len(), xml_v2.len());
+        fs::write(d.join("body/1.xml"), xml_v2).unwrap();
+        let fp2 = case_meta_fingerprint(&d).unwrap();
+        assert_ne!(fp1, fp2, "same-length XML edit under unchanged index must change case-meta fingerprint");
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[cfg(unix)]
