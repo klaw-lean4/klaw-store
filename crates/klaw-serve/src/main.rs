@@ -1,7 +1,8 @@
 //! `klaw-serve` CLI: `#388` Part 5 읽기 전용 Plane 1 / Plane 2 HTTP 서빙 데몬 (`db/openapi.yaml`).
 
 use klaw_serve::{
-    find_default_openapi_path, serve_listener, Plane2Backend, Plane2Snapshot, ServeState,
+    find_default_openapi_path, resolve_defer_store, serve_listener, Plane2Backend, Plane2Snapshot,
+    ServeLoadOptions, ServeState,
 };
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -20,6 +21,10 @@ fn usage() {
            --openapi <FILE>           서빙할 db/openapi.yaml 경로\n\
            --reviews-file <FILE>      포털 리뷰 JSONL 영속 파일 (기본: <store>/portal_reviews.jsonl)\n\
            --coordinator-state <FILE> ops/remote 코디네이터 state.json 또는 workers.json 경로\n\
+           --defer-store              빌드 모드: 스토어 파생 인덱스를 만들지 않고 법령·판례·발견 질의를 503 으로 막음 (워커·상태 경로는 서빙)\n\
+         \n\
+         env:\n\
+           KLAW_SERVE_DEFER_STORE    on 이면 --defer-store 와 같은 빌드 모드\n\
          \n\
          env (HTTP):\n\
            KLAW_HTTP_POOL_SIZE        HTTP 워커 스레드 풀 크기 (기본: 가용 코어 4..32, 2..256)\n\
@@ -47,6 +52,7 @@ fn main() -> ExitCode {
     let mut openapi_path: Option<PathBuf> = None;
     let mut reviews_file: Option<PathBuf> = None;
     let mut coord_state: Option<PathBuf> = None;
+    let mut defer_store = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -79,6 +85,10 @@ fn main() -> ExitCode {
                 coord_state = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--defer-store" => {
+                defer_store = true;
+                i += 1;
+            }
             "-h" | "--help" => {
                 usage();
                 return ExitCode::SUCCESS;
@@ -100,6 +110,23 @@ fn main() -> ExitCode {
     if plane2_snap.is_some() && pg_psql.is_some() {
         eprintln!("klaw-serve: --plane2-snapshot 과 --pg-psql 은 동시에 지정할 수 없습니다");
         return ExitCode::from(2);
+    }
+
+    // 빌드 모드 판정은 Plane 2 적재보다 먼저 한다 (#23). 스냅샷 전체 적재와
+    // psql 풀 prewarm 이 먼저 일어나면 RSS 절감 목적이 부분적으로 무효화된다.
+    let deferred = match resolve_defer_store(defer_store) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("klaw-serve: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if deferred && (plane2_snap.is_some() || pg_psql.is_some()) {
+        eprintln!(
+            "klaw-serve: 빌드 모드(--defer-store)에서는 Plane 2 스냅샷 적재와 psql 풀 prewarm 을 건너뜁니다"
+        );
+        plane2_snap = None;
+        pg_psql = None;
     }
 
     let plane2 = if let Some(sp) = plane2_snap {
@@ -131,13 +158,17 @@ fn main() -> ExitCode {
     let resolved_openapi = openapi_path.or_else(|| find_default_openapi_path(&sdir));
     let reviews_explicit = reviews_file.is_some();
     let resolved_reviews = reviews_file.unwrap_or_else(|| sdir.join("portal_reviews.jsonl"));
-    let state = match ServeState::load_with_options(
+    let state = match ServeState::load_with_serve_options(
         &sdir,
         plane2,
         resolved_openapi.as_deref(),
-        Some(resolved_reviews),
-        reviews_explicit,
-        coord_state,
+        ServeLoadOptions {
+            reviews_file: Some(resolved_reviews),
+            reviews_file_explicit: reviews_explicit,
+            coordinator_state_path: coord_state,
+            defer_store: Some(deferred),
+            ..ServeLoadOptions::default()
+        },
     ) {
         Ok(st) => Arc::new(st),
         Err(e) => {
@@ -171,12 +202,13 @@ fn main() -> ExitCode {
         state.norms.cached().0
     );
     println!(
-        "klaw-serve listening on http://{} (generation=v{}, snap_date={}, plane2={}, graph_backing={})",
+        "klaw-serve listening on http://{} (generation=v{}, snap_date={}, plane2={}, graph_backing={}, store_deferred={})",
         bind_addr,
         state.manifest.version,
         state.manifest.snap_date,
         state.plane2.is_some(),
-        state.graph_backing_kind
+        state.graph_backing_kind,
+        state.store_deferred
     );
 
     if let Err(e) = serve_listener(listener, state, None) {

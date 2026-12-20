@@ -1,15 +1,22 @@
 //! `klaw-store` CLI (`#388` Part 2):
 //! - `klaw-store verify [--store] <STORE_DIR>`
-//! - `klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND]`
+//! - `klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]`
+//! - `klaw-store attach-cases --store <STORE_DIR> --case-meta-dir SNAP_PREC_DIR`
+//! - `klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]`
+//! - `klaw-store export-report --store <STORE_DIR> --out <OUT_DIR>`
+//! - `klaw-store export-lean --store <STORE_DIR> --out <OUT_DIR>`
 
-use klaw_store::ingest::{ingest_build_dir_with_options, merge_sub_stores};
-use klaw_store::manifest::verify_store;
+use klaw_store::export::{export_lean, export_report};
+use klaw_store::ingest::{
+    case_meta_bytes, collect_case_meta, ingest_build_dir_with_options, merge_sub_stores,
+};
+use klaw_store::manifest::{attach_cases_generation, verify_store};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]"
+        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--kind KIND] [--abrv CATALOG.jsonl] [--case-meta-dir SNAP_PREC_DIR]\n  klaw-store attach-cases --store <STORE_DIR> --case-meta-dir SNAP_PREC_DIR\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD] [--abrv CATALOG.jsonl]\n  klaw-store export-report --store <STORE_DIR> --out <OUT_DIR>\n  klaw-store export-lean --store <STORE_DIR> --out <OUT_DIR>"
     );
 }
 
@@ -77,9 +84,24 @@ fn copy_abrv_catalog(src: &str, store_dir: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn cache_sig_json() -> String {
+    let h = env!("KLAW_STORE_INGEST_SRC_HASH");
+    format!(
+        "{{\"bin\":\"klaw-store\",\"schema\":1,\"code_sem_hash\":\"{h}\",\"sub_hashes\":{{\"ingest\":\"{h}\"}}}}"
+    )
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--cache-sig") => {
+            if args.len() != 1 {
+                usage();
+                return ExitCode::from(2);
+            }
+            println!("{}", cache_sig_json());
+            return ExitCode::SUCCESS;
+        }
         Some("verify") => {
             let store_opt = if args.len() == 2 && !args[1].starts_with('-') {
                 Some(args[1].as_str())
@@ -194,6 +216,64 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("attach-cases") => {
+            let mut store_dir: Option<String> = None;
+            let mut case_meta_dir: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--store" if i + 1 < args.len() => {
+                        if store_dir.is_some() {
+                            eprintln!("중복 인자: --store");
+                            usage();
+                            return ExitCode::from(2);
+                        }
+                        store_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--case-meta-dir" if i + 1 < args.len() => {
+                        if case_meta_dir.is_some() {
+                            eprintln!("중복 인자: --case-meta-dir");
+                            usage();
+                            return ExitCode::from(2);
+                        }
+                        case_meta_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("알 수 없는 인자: {other}");
+                        usage();
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(sdir), Some(meta)) = (store_dir, case_meta_dir) else {
+                usage();
+                return ExitCode::from(2);
+            };
+            if sdir.trim().is_empty() || meta.trim().is_empty() {
+                eprintln!("빈 경로 인자는 허용되지 않습니다");
+                usage();
+                return ExitCode::from(2);
+            }
+            let run = collect_case_meta(Path::new(&meta)).and_then(|cases| {
+                let bytes = case_meta_bytes(&cases)?;
+                attach_cases_generation(Path::new(&sdir), &bytes, cases.len())
+            });
+            match run {
+                Ok(m) => {
+                    println!(
+                        "klaw-store attach-cases OK (v{}, laws={}, cases={})",
+                        m.version, m.laws_count, m.cases_count
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("klaw-store attach-cases FAIL: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Some("merge") => {
             let mut sub_stores_csv: Option<String> = None;
             let mut store_dir: Option<String> = None;
@@ -261,6 +341,79 @@ fn main() -> ExitCode {
                 Err(e) => {
                     eprintln!("klaw-store merge FAIL: {e}");
                     ExitCode::from(1)
+                }
+            }
+        }
+        Some(sub @ ("export-report" | "export-lean")) => {
+            let mut store_dir: Option<String> = None;
+            let mut out_dir: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--store" if i + 1 < args.len() => {
+                        if store_dir.is_some() {
+                            eprintln!("중복 인자: --store");
+                            usage();
+                            return ExitCode::from(2);
+                        }
+                        store_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--out" if i + 1 < args.len() => {
+                        if out_dir.is_some() {
+                            eprintln!("중복 인자: --out");
+                            usage();
+                            return ExitCode::from(2);
+                        }
+                        out_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("알 수 없는 인자: {other}");
+                        usage();
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(sdir), Some(odir)) = (store_dir, out_dir) else {
+                usage();
+                return ExitCode::from(2);
+            };
+            if sub == "export-report" {
+                match export_report(Path::new(&sdir), Path::new(&odir)) {
+                    Ok(b) => {
+                        println!(
+                            "klaw-store export-report OK (v{}, snap={}, files={})",
+                            b.store_version,
+                            b.snap_date,
+                            b.files.len()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("klaw-store export-report FAIL: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                match export_lean(Path::new(&sdir), Path::new(&odir)) {
+                    Ok(m) => {
+                        println!(
+                            "klaw-store export-lean OK (v{}, snap={}, laws={}, arts={}, edges={}, norms={}, conflicts={})",
+                            m.store_version,
+                            m.snap_date,
+                            m.laws_count,
+                            m.arts_count,
+                            m.edges_count,
+                            m.norms_count,
+                            m.conflicts_count
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("klaw-store export-lean FAIL: {e}");
+                        ExitCode::from(1)
+                    }
                 }
             }
         }
@@ -332,5 +485,123 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn inv10_cache_sig_json_schema_and_ingest_hash() {
+        let raw = cache_sig_json();
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+        assert_eq!(v["bin"], "klaw-store");
+        assert_eq!(v["schema"], 1);
+        let h = v["code_sem_hash"].as_str().expect("code_sem_hash str");
+        assert!(h.starts_with("KLW_INGEST_SRC_"), "unexpected prefix: {h}");
+        assert_eq!(v["sub_hashes"]["ingest"].as_str(), Some(h));
+        assert_eq!(h, env!("KLAW_STORE_INGEST_SRC_HASH"));
+    }
+
+    #[test]
+    fn stage0_repro_build_rs_scope_truncation_and_silent_missing_file() {
+        use std::process::Command;
+        let tmp = std::env::temp_dir().join(format!("klaw_store_stage0_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+
+        let build_rs = Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs");
+        let bin_ext = if cfg!(windows) { ".exe" } else { "" };
+        let runner = tmp.join(format!("build_runner{bin_ext}"));
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let status = Command::new(rustc)
+            .arg("--edition=2021")
+            .arg(&build_rs)
+            .arg("-o")
+            .arg(&runner)
+            .status()
+            .expect("compile build.rs");
+        assert!(status.success(), "build.rs standalone compile failed");
+
+        let run_sig = |dir: &Path| -> Result<String, i32> {
+            let out = Command::new(&runner)
+                .env("CARGO_MANIFEST_DIR", dir)
+                .output()
+                .expect("run build_runner");
+            if !out.status.success() {
+                return Err(out.status.code().unwrap_or(1));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let line = stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("cargo:rustc-env=KLAW_STORE_INGEST_SRC_HASH="))
+                .expect("rustc-env line")
+                .to_string();
+            Ok(line)
+        };
+
+        // 반례 1: 필수 소스 파일 누락 시 빈 문자열 침묵 해싱 대신 빌드 실패해야 함
+        let missing_res = run_sig(&tmp);
+        assert!(
+            missing_res.is_err(),
+            "missing source files must fail build.rs instead of silent empty hashing"
+        );
+
+        for f in [
+            "ingest.rs",
+            "manifest.rs",
+            "pack.rs",
+            "norms_idx.rs",
+            "search_idx.rs",
+            "graph.rs",
+            "key.rs",
+            "seal.rs",
+            "main.rs",
+            "lib.rs",
+        ] {
+            std::fs::write(tmp.join("src").join(f), "pub fn base() -> u32 { 1 }\n").unwrap();
+        }
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\nname=\"klaw-store\"\nversion=\"0.1.0\"\n").unwrap();
+        let h_base = run_sig(&tmp).expect("valid tree must succeed");
+
+        // 반례 2 (#19 완료 조건): norms_idx.rs / search_idx.rs 변경 시 해시가 갱신되어야 함
+        std::fs::write(tmp.join("src/norms_idx.rs"), "pub fn base() -> u32 { 2 }\n").unwrap();
+        let h_norms = run_sig(&tmp).unwrap();
+        assert_ne!(h_base, h_norms, "norms_idx.rs change must update ingest code_sem_hash");
+
+        // 반례 3: #[cfg(test)] 뒤 프로덕션 코드 절단 금지
+        std::fs::write(
+            tmp.join("src/ingest.rs"),
+            "#[cfg(test)]\nfn t() {}\npub fn prod() -> u32 { 10 }\n",
+        )
+        .unwrap();
+        let h_mid1 = run_sig(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("src/ingest.rs"),
+            "#[cfg(test)]\nfn t() {}\npub fn prod() -> u32 { 20 }\n",
+        )
+        .unwrap();
+        let h_mid2 = run_sig(&tmp).unwrap();
+        assert_ne!(h_mid1, h_mid2, "production code after #[cfg(test)] must not be truncated");
+
+        // 반례 4: 토큰 경계 접힘 금지 (`a && b` vs `a & &b`)
+        std::fs::write(tmp.join("src/ingest.rs"), "pub fn f(a: bool, b: bool) -> bool { a && b }\n").unwrap();
+        let h_tok1 = run_sig(&tmp).unwrap();
+        std::fs::write(tmp.join("src/ingest.rs"), "pub fn f(a: bool, b: bool) -> bool { a & &b }\n").unwrap();
+        let h_tok2 = run_sig(&tmp).unwrap();
+        assert_ne!(h_tok1, h_tok2, "`&&` vs `& &` must produce distinct hashes");
+
+        // 음성 대조 (INV-10): 주석·공백·#[cfg(test)] 내부 수정 및 TOML 주석 수정은 해시 불변이어야 함
+        std::fs::write(
+            tmp.join("src/search_idx.rs"),
+            "// comment 1\npub fn idx(x: char) -> bool { x == '\"' }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(1, 1); } }\n",
+        )
+        .unwrap();
+        let h_cos1 = run_sig(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("src/search_idx.rs"),
+            "/* block comment */\npub   fn   idx ( x : char ) -> bool { x == '\"' }\n#[cfg(test)]\nmod tests { #[test] fn t() { assert_eq!(2, 2); } }\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "# toml comment\n[package]\nname=\"klaw-store\"\nversion=\"0.1.0\"\n").unwrap();
+        let h_cos2 = run_sig(&tmp).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(h_cos1, h_cos2, "comment/ws/cfg(test)/TOML-comment changes must preserve ingest hash");
     }
 }

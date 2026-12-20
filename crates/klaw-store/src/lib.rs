@@ -8,6 +8,7 @@
 //! - `klaw-build` 산출물 → Plane 1 세대 적재기 (`ingest`)
 //! - 규범 세대 파일 지연 적재기와 LRU 캐시 (`norms`), `law_id -> offset` 색인 아티팩트 (`norms_idx`)
 
+pub mod export;
 pub mod graph;
 pub mod ingest;
 pub mod key;

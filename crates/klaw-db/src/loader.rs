@@ -108,10 +108,12 @@ pub fn normalize_level(kind: &str, raw_kind: &str) -> Result<String> {
         "대통령령"
     } else if rk.contains("총리령") || rk.contains("부령") {
         "총리령·부령"
-    } else if rk == "헌법" || rk.contains("헌법") {
+    } else if rk == "헌법" {
         "헌법"
     } else if rk.contains("법률") {
         "법률"
+    } else if rk.contains("헌법") {
+        "헌법"
     } else {
         rk
     };
@@ -223,6 +225,18 @@ pub fn validate_version_records(records: &[VersionRecord]) -> Result<()> {
         check_keyword_len("law_version.law_id", &r.law_id)?;
         check_keyword_len("law_version.kind", &r.kind)?;
         check_keyword_len("law.level", &r.level)?;
+        if r.mst.contains("$$") || r.mst.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            bail!(
+                "law_version.mst 에 허용되지 않는 제어·공백·달러 인용 구분자가 포함됨: {:?}",
+                abbreviate(&r.mst)
+            );
+        }
+        if r.law_id.contains("$$") || r.law_id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            bail!(
+                "law_version.law_id 에 허용되지 않는 제어·공백·달러 인용 구분자가 포함됨: {:?}",
+                abbreviate(&r.law_id)
+            );
+        }
         let Some((lo, hi)) = parse_generated_valid_range(&r.valid) else {
             bail!("판본 {} 의 유효 구간 형식이 잘못됨: {:?}", r.mst, r.valid);
         };
@@ -270,34 +284,63 @@ pub fn validate_version_records(records: &[VersionRecord]) -> Result<()> {
     Ok(())
 }
 
-/// XML 주석을 제거한 사본을 만든다. CDATA 안의 `<!--`는 주석이 아니다 (#637).
-fn strip_xml_comments(xml: &str) -> String {
+/// XML 주석을 제거한 사본을 만든다. CDATA·태그 속성 따옴표 안의 `<!--`는 주석이 아니며,
+/// 닫히지 않은 `<!--`·`<![CDATA[`·`<?` 는 침묵 절단하지 않고 오류로 거부한다 (#637, #11).
+fn strip_xml_comments(xml: &str) -> Result<String> {
     let mut out = String::with_capacity(xml.len());
     let mut i = 0usize;
+    let mut in_tag = false;
+    let mut quote: Option<char> = None;
     while i < xml.len() {
         let rest = &xml[i..];
-        if rest.starts_with("<![CDATA[") {
+        if let Some(q) = quote {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            i += ch.len_utf8();
+        } else if in_tag {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            if ch == '"' || ch == '\'' {
+                quote = Some(ch);
+            } else if ch == '>' {
+                in_tag = false;
+            }
+            i += ch.len_utf8();
+        } else if rest.starts_with("<![CDATA[") {
             if let Some(p) = rest[9..].find("]]>") {
                 let end = i + 9 + p + 3;
                 out.push_str(&xml[i..end]);
                 i = end;
             } else {
-                out.push_str(rest);
-                break;
+                bail!("닫히지 않은 CDATA 구간");
             }
         } else if rest.starts_with("<!--") {
             if let Some(p) = rest[4..].find("-->") {
                 i += 4 + p + 3;
             } else {
-                break;
+                bail!("닫히지 않은 XML 주석");
+            }
+        } else if rest.starts_with("<?") {
+            if let Some(p) = rest[2..].find("?>") {
+                let end = i + 2 + p + 2;
+                out.push_str(&xml[i..end]);
+                i = end;
+            } else {
+                bail!("닫히지 않은 XML 처리 지시문");
             }
         } else {
             let ch = rest.chars().next().unwrap();
+            if ch == '<' && !rest.starts_with("<!") {
+                in_tag = true;
+            }
             out.push(ch);
             i += ch.len_utf8();
         }
     }
-    out
+    Ok(out)
 }
 
 /// 태그 블록 하나의 전체 구간과 내부 구간.
@@ -438,7 +481,7 @@ fn decode_xml_entities(raw: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let tail = &rest[amp..];
-        let Some(semi) = tail.find(';').filter(|&i| i <= 12) else {
+        let Some(semi) = tail.find(';').filter(|&i| i <= 64) else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -453,9 +496,33 @@ fn decode_xml_entities(raw: &str) -> String {
             _ => ent
                 .strip_prefix("#x")
                 .or_else(|| ent.strip_prefix("#X"))
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()))
-                .and_then(char::from_u32)
+                .and_then(|h| {
+                    if h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    let trimmed = h.trim_start_matches('0');
+                    let cp = if trimmed.is_empty() {
+                        0
+                    } else {
+                        u32::from_str_radix(trimmed, 16).ok()?
+                    };
+                    char::from_u32(cp)
+                })
+                .or_else(|| {
+                    ent.strip_prefix('#').and_then(|d| {
+                        if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
+                            return None;
+                        }
+                        let trimmed = d.trim_start_matches('0');
+                        let cp = if trimmed.is_empty() {
+                            0
+                        } else {
+                            trimmed.parse::<u32>().ok()?
+                        };
+                        char::from_u32(cp)
+                    })
+                })
+                .filter(|&c| c != '\0')
                 .map(|c| c.to_string()),
         };
         match decoded {
@@ -577,10 +644,16 @@ fn parse_addendum_article_header(
         return Ok(None);
     }
     let jo_br: i64 = match c.get(2) {
-        Some(m) => m
-            .as_str()
-            .parse()
-            .map_err(|_| anyhow::anyhow!("부칙 가지번호가 i64 범위를 벗어남: {}", m.as_str()))?,
+        Some(m) => {
+            let br: i64 = m
+                .as_str()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("부칙 가지번호가 i64 범위를 벗어남: {}", m.as_str()))?;
+            if br <= 0 {
+                bail!("부칙 가지번호 0은 본조와 충돌하므로 유효하지 않음: 제{jo}조의{}", m.as_str());
+            }
+            br
+        }
         None => 0,
     };
     // code = jo*1000+jo_br 인코딩에서 가지번호 1000 이상은 다음 조와 충돌한다 (#745).
@@ -884,6 +957,36 @@ pub struct VersionRecord {
     pub dup_articles: usize,
 }
 
+fn build_article_body_json(art: &Art, code: i64) -> Result<Value> {
+    let mut paras_json: Vec<Value> = Vec::new();
+    for p in &art.paras {
+        let mut items: Vec<Value> = Vec::new();
+        for it in &p.items {
+            let mut subs: Vec<Value> = Vec::new();
+            for sub in &it.subs {
+                let mut sub_json = json!({"no": int_to_i64(&sub.no)?, "text": sub.text});
+                if sub.deleted {
+                    sub_json["deleted"] = json!(true);
+                }
+                subs.push(sub_json);
+            }
+            let mut item_json = json!({"no": int_to_i64(&it.no)?, "text": it.text, "subs": subs});
+            if it.deleted {
+                item_json["deleted"] = json!(true);
+            }
+            items.push(item_json);
+        }
+        paras_json.push(json!({"no": int_to_i64(&p.no)?, "text": p.text, "deleted": p.deleted, "items": items}));
+    }
+    Ok(json!({
+        "code": code,
+        "title": art.title,
+        "text": art.text,
+        "deleted": art.deleted,
+        "paras": paras_json,
+    }))
+}
+
 pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate) -> Result<VersionRecord> {
     let raw_xml = fs::read(xml_path)?;
     let raw_hash = hex::encode(Sha256::digest(&raw_xml));
@@ -905,7 +1008,7 @@ pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate
         .map_err(|e| anyhow::anyhow!(e))?;
     // 원시 문자열을 훑는 아래 태그 추출이 주석 속 가짜 값을 채택하지 않도록 주석을 먼저 걷어낸다 (#637).
     // raw_xml 과 raw_hash 는 원문 그대로 보존한다.
-    let scan_str = strip_xml_comments(&raw_str);
+    let scan_str = strip_xml_comments(&raw_str)?;
     // UTF-8 이 아닌 파일 이름을 `unknown` 으로 접으면 서로 다른 파일이 같은
     // 대체 일련번호를 쓸 수 있다 (#745).
     let stem = xml_path
@@ -962,7 +1065,11 @@ pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate
         format!("{db_kind}:{serial}")
     };
     let level = normalize_level(db_kind, &parsed.kind)?;
-    let name = if parsed.name.is_empty() { stem } else { parsed.name.clone() };
+    let name = if parsed.name.trim().is_empty() {
+        stem
+    } else {
+        parsed.name.clone()
+    };
 
     let mut seen_counts: HashMap<(String, i64, i64), i64> = HashMap::new();
     let mut articles = Vec::new();
@@ -991,25 +1098,7 @@ pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate
             Some(ae) if ae >= effective => ae,
             _ => effective,
         };
-        let mut paras_json: Vec<Value> = Vec::new();
-        for p in &art.paras {
-            let mut items: Vec<Value> = Vec::new();
-            for it in &p.items {
-                let mut subs: Vec<Value> = Vec::new();
-                for sub in &it.subs {
-                    subs.push(json!({"no": int_to_i64(&sub.no)?, "text": sub.text}));
-                }
-                items.push(json!({"no": int_to_i64(&it.no)?, "text": it.text, "subs": subs}));
-            }
-            paras_json.push(json!({"no": int_to_i64(&p.no)?, "text": p.text, "deleted": p.deleted, "items": items}));
-        }
-        let body = json!({
-            "code": code,
-            "title": art.title,
-            "text": art.text,
-            "deleted": art.deleted,
-            "paras": paras_json,
-        });
+        let body = build_article_body_json(art, code)?;
         articles.push(ArticleRow {
             mst: mst.clone(),
             law_id: law_id.clone(),
@@ -1505,8 +1594,15 @@ pub fn build_load_sql(
             "WITH _del_ver AS (DELETE FROM public.law_version WHERE law_id = {law_q} AND mst <> {mst_q} AND effective = {eff_sql} RETURNING mst) INSERT INTO public.es_outbox (mst, op) SELECT mst, 'delete' FROM _del_ver;"
         ));
         // 이미 다른 법령이 쓰는 mst 면 어느 법령끼리 충돌했는지 보고하고 멈춘다 (#745).
+        // mst·law_id 안에 `$$` 가 섞여도 달러 인용 본문 경계가 깨지지 않도록 충돌 없는 태그를 고른다 (#11).
+        let mut do_tag = "$klaw_do$".to_string();
+        let mut do_tag_idx = 0u32;
+        while mst_q.contains(&do_tag) || law_q.contains(&do_tag) {
+            do_tag_idx += 1;
+            do_tag = format!("$klaw_do_{do_tag_idx}$");
+        }
         lines.push(format!(
-            "DO $$ BEGIN IF EXISTS (SELECT 1 FROM public.law_version WHERE mst = {mst_q} AND law_id <> {law_q}) THEN RAISE EXCEPTION 'mst 충돌: % 가 다른 law_id 에 이미 쓰임 (이번 law_id %)', {mst_q}, {law_q}; END IF; END $$;"
+            "DO {do_tag} BEGIN IF EXISTS (SELECT 1 FROM public.law_version WHERE mst = {mst_q} AND law_id <> {law_q}) THEN RAISE EXCEPTION 'mst 충돌: % 가 다른 law_id 에 이미 쓰임 (이번 law_id %)', {mst_q}, {law_q}; END IF; END {do_tag};"
         ));
         // 구간을 닫는 것은 하한이 이 판본 시행일보다 이른 조문만이다. 하한이 그 이후인
         // 유예 조문은 이 판본이 같은 조문을 실을 때만 지운다. 싣지 않으면 옛 판본에
@@ -2568,6 +2664,106 @@ mod tests {
         assert_eq!(run(&["--help".into(), "--raw".into(), raw.clone()]), 2);
         assert_eq!(run(&["--raw".into(), raw, "--date".into(), "2025-01-01junk".into()]), 2);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn issue_11_comment_entity_level_branch_zero_and_dollar_quote_boundaries() {
+        // 1) 미닫힘 주석·CDATA 거부(음성), 속성 따옴표 안 `<!--` 보존 및 정상 주석 제거(양성)
+        assert!(strip_xml_comments("<법령><!-- 미닫힘<공포번호>1</공포번호></법령>").is_err());
+        assert!(strip_xml_comments("<법령><![CDATA[미닫힘</법령>").is_err());
+        let kept = strip_xml_comments("<법령 비고=\"a<!--b\"><!--진짜주석--><공포번호>42</공포번호></법령>").unwrap();
+        assert!(kept.contains("비고=\"a<!--b\"") && !kept.contains("진짜주석"));
+        assert_eq!(xml_first_tag(&kept, &["공포번호"]).unwrap(), "42");
+
+        // 2) NUL(`&#0;`·`&#x0;`) 및 부호(`&#+55;`) 거부(음성), 긴 앞자리 0 숫자 엔티티 해석(양성)
+        assert_eq!(decode_xml_entities("앞&#0;뒤"), "앞&#0;뒤");
+        assert_eq!(decode_xml_entities("앞&#x0000;뒤"), "앞&#x0000;뒤");
+        assert_eq!(decode_xml_entities("&#+55;"), "&#+55;");
+        assert_eq!(decode_xml_entities("&#0000000000000055;&#x00000000000037;"), "77");
+
+        // 3) 위계 정규화: '헌법재판소법률'은 '법률'로, '헌법'·'대한민국헌법'은 '헌법'으로 분류
+        assert_eq!(normalize_level("law", "헌법재판소법률").unwrap(), "법률");
+        assert_eq!(normalize_level("law", "헌법").unwrap(), "헌법");
+        assert_eq!(normalize_level("law", "대한민국헌법").unwrap(), "헌법");
+
+        // 4) 부칙 `제1조의0` 본조 충돌 거부(음성), `제1조의2` 정상 수용(양성)
+        let eff = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let mut seen = HashMap::new();
+        let mut dups = 0;
+        assert!(extract_addenda_articles(
+            "<법령><부칙><부칙단위><부칙공포일자>20250101</부칙공포일자><부칙공포번호>1</부칙공포번호><부칙내용>제1조의0(시행일) 시행한다.</부칙내용></부칙단위></부칙></법령>",
+            "law:1", "law:001", eff, &mut seen, &mut dups
+        ).is_err());
+        let ok_rows = extract_addenda_articles(
+            "<법령><부칙><부칙단위><부칙공포일자>20250101</부칙공포일자><부칙공포번호>1</부칙공포번호><부칙내용>제1조의2(적용례) 적용한다.</부칙내용></부칙단위></부칙></법령>",
+            "law:1", "law:001", eff, &mut seen, &mut dups
+        ).unwrap();
+        assert_eq!((ok_rows[0].jo, ok_rows[0].jo_br), (1, 2));
+
+        // 5) 식별자(`mst`·`law_id`) 내 `$$`·공백·제어문자 검증 거부 및 SQL 달러 인용 탈출 방지
+        let prom = NaiveDate::from_ymd_opt(2024, 12, 1).unwrap();
+        let mut bad_records = [mk_version("law:100$$inject", eff, prom, "1", "법률", "시험법")];
+        assert!(validate_version_records(&bad_records).is_err());
+        bad_records[0].mst = "law:100$klaw_do$x".into();
+        let sql = build_load_sql(&bad_records, eff, &["law".into()], "note", Some(1));
+        assert!(sql.contains("DO $klaw_do_1$ BEGIN") && sql.contains("END $klaw_do_1$;"), "{sql}");
+    }
+
+    #[test]
+    fn issue_13_preserves_deleted_flag_on_items_and_subs() {
+        let art = Art {
+            code: klaw_xml::py::Int::Small(1000),
+            title: "시험조".into(),
+            text: "제1조(시험조)".into(),
+            deleted: false,
+            paras: vec![klaw_xml::Para {
+                no: klaw_xml::py::Int::Small(1),
+                text: "①".into(),
+                deleted: false,
+                items: vec![
+                    klaw_xml::Item {
+                        no: klaw_xml::py::Int::Small(1000),
+                        text: "1. 삭제 <2020. 1. 1.>".into(),
+                        deleted: true,
+                        subs: vec![
+                            klaw_xml::Sub {
+                                no: klaw_xml::py::Int::Small(1),
+                                text: "가. 삭제".into(),
+                                deleted: true,
+                            },
+                            klaw_xml::Sub {
+                                no: klaw_xml::py::Int::Small(2),
+                                text: "나. 살아있음".into(),
+                                deleted: false,
+                            },
+                        ],
+                    },
+                    klaw_xml::Item {
+                        no: klaw_xml::py::Int::Small(2000),
+                        text: "2. 살아있음".into(),
+                        deleted: false,
+                        subs: vec![klaw_xml::Sub {
+                            no: klaw_xml::py::Int::Small(1),
+                            text: "가. 삭제 <2021. 1. 1.>".into(),
+                            deleted: true,
+                        }],
+                    },
+                ],
+            }],
+            effective: None,
+            note_date: None,
+            note_detc: vec![],
+            fine_text: None,
+            no_sem: false,
+            own_name: None,
+        };
+        let body = build_article_body_json(&art, 1000).unwrap();
+        let items = body["paras"][0]["items"].as_array().unwrap();
+        assert_eq!(items[0].get("deleted"), Some(&json!(true)));
+        assert_eq!(items[0]["subs"][0].get("deleted"), Some(&json!(true)));
+        assert!(items[0]["subs"][1].get("deleted").is_none());
+        assert!(items[1].get("deleted").is_none());
+        assert_eq!(items[1]["subs"][0].get("deleted"), Some(&json!(true)));
     }
 
 }

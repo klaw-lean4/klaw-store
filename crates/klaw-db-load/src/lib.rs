@@ -216,17 +216,25 @@ fn article_body_json(art: &Art) -> Result<String, String> {
                         .subs
                         .iter()
                         .map(|s| {
-                            json!({
+                            let mut sub_json = json!({
                                 "no": int_to_i64(&s.no),
                                 "text": s.text,
-                            })
+                            });
+                            if s.deleted {
+                                sub_json["deleted"] = json!(true);
+                            }
+                            sub_json
                         })
                         .collect();
-                    json!({
+                    let mut item_json = json!({
                         "no": int_to_i64(&it.no),
                         "text": it.text,
                         "subs": subs,
-                    })
+                    });
+                    if it.deleted {
+                        item_json["deleted"] = json!(true);
+                    }
+                    item_json
                 })
                 .collect();
             json!({
@@ -2611,5 +2619,62 @@ mod tests {
         assert!(bulk_sql.contains("CREATE INDEX IF NOT EXISTS idx_snap_catalog_target_item ON snap_catalog (target_dir, (left(item_id, 256)));"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_13_article_body_json_preserves_item_and_sub_deleted() {
+        let art = Art {
+            code: klaw_xml::py::Int::Small(1000),
+            title: "시험조".into(),
+            text: "제1조(시험조)".into(),
+            deleted: false,
+            paras: vec![klaw_xml::Para {
+                no: klaw_xml::py::Int::Small(1),
+                text: "①".into(),
+                deleted: false,
+                items: vec![
+                    klaw_xml::Item {
+                        no: klaw_xml::py::Int::Small(1000),
+                        text: "1. 삭제 <2020. 1. 1.>".into(),
+                        deleted: true,
+                        subs: vec![
+                            klaw_xml::Sub {
+                                no: klaw_xml::py::Int::Small(1),
+                                text: "가. 삭제".into(),
+                                deleted: true,
+                            },
+                            klaw_xml::Sub {
+                                no: klaw_xml::py::Int::Small(2),
+                                text: "나. 살아있음".into(),
+                                deleted: false,
+                            },
+                        ],
+                    },
+                    klaw_xml::Item {
+                        no: klaw_xml::py::Int::Small(2000),
+                        text: "2. 살아있음".into(),
+                        deleted: false,
+                        subs: vec![klaw_xml::Sub {
+                            no: klaw_xml::py::Int::Small(1),
+                            text: "가. 삭제 <2021. 1. 1.>".into(),
+                            deleted: true,
+                        }],
+                    },
+                ],
+            }],
+            effective: None,
+            note_date: None,
+            note_detc: vec![],
+            fine_text: None,
+            no_sem: false,
+            own_name: None,
+        };
+        let body: Value = serde_json::from_str(&article_body_json(&art).unwrap()).unwrap();
+        let items = body["paras"][0]["items"].as_array().unwrap();
+        assert_eq!(items[0].get("deleted"), Some(&json!(true)));
+        assert_eq!(items[0]["subs"][0].get("deleted"), Some(&json!(true)));
+        assert!(items[0]["subs"][1].get("deleted").is_none());
+        assert!(items[1].get("deleted").is_none());
+        assert_eq!(items[1]["subs"][0].get("deleted"), Some(&json!(true)));
     }
 }

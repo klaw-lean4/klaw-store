@@ -36,6 +36,9 @@ pub struct HealthStatus {
     pub plane1_generation: u64,
     pub snap_date: String,
     pub plane2_pg_enabled: bool,
+    /// 빌드 모드(`--defer-store`)로 스토어 질의가 막혀 있는지 (#23).
+    #[serde(default)]
+    pub store_deferred: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2012,6 +2015,8 @@ pub struct Observability {
     pub worker_leases_acquired_total: u64,
     pub worker_leases_released_total: u64,
     pub plane2_mode: &'static str,
+    /// 빌드 모드 (#23): 스토어 의존 질의가 503 `store_deferred` 로 거부되는 상태.
+    pub store_deferred: bool,
     pub psql: PsqlPoolObs,
     pub graph_backing_kind: &'static str,
     /// `KLAW_SERVE_GRAPH_BACKING` 이 요청한 백킹.
@@ -2049,6 +2054,7 @@ impl Observability {
             pack.insert((*name).to_string(), json!(u8::from(*readable)));
         }
         json!({
+            "store_deferred": self.store_deferred,
             "http": {
                 "pool_size": self.http_pool_size,
                 "sse_configured_max": self.sse_configured_max,
@@ -2878,6 +2884,51 @@ fn norms_prefetch_from_env() -> Result<bool, String> {
     resolve_norms_prefetch_env(std::env::var("KLAW_SERVE_NORMS_PREFETCH").ok().as_deref())
 }
 
+/// `KLAW_SERVE_DEFER_STORE` 해석 (#23). 기본은 꺼짐이다.
+///
+/// 켜면 빌드 모드: 기동 뒤 파생 인덱스 워밍·규범 프리페치를 하지 않고, 스토어 의존
+/// 질의(법령·판례·발견)는 503 `store_deferred` 로 명시 거부한다. 워커 heartbeat·작업
+/// 배정·health·metrics·pipeline status 는 스토어 없이 동작하므로 그대로 서빙한다.
+/// 코퍼스 빌드 중 serve RSS 가 빌드 몫 RAM 을 잠식하지 않게 하는 것이 목적이다.
+fn resolve_defer_store_env(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "0" | "false" | "no" => Ok(false),
+            "on" | "1" | "true" | "yes" => Ok(true),
+            _ => Err(format!(
+                "KLAW_SERVE_DEFER_STORE 값이 올바르지 않습니다: {v} (on|off)"
+            )),
+        },
+    }
+}
+
+fn defer_store_from_env() -> Result<bool, String> {
+    resolve_defer_store_env(std::env::var("KLAW_SERVE_DEFER_STORE").ok().as_deref())
+}
+
+/// CLI `--defer-store` 와 `KLAW_SERVE_DEFER_STORE` 를 합쳐 빌드 모드 여부를 정한다 (#23).
+/// `main` 이 Plane 2 스냅샷 적재·psql 풀 prewarm 보다 먼저 호출해, 빌드 모드에서는
+/// 그 적재 자체를 건너뛸 수 있게 한다(RSS 절감이 선적재로 무효화되지 않도록).
+pub fn resolve_defer_store(cli_defer_store: bool) -> Result<bool, String> {
+    if cli_defer_store {
+        Ok(true)
+    } else {
+        defer_store_from_env()
+    }
+}
+
+/// 스토어 파생 상태·규범·발견 적재에 의존하는 경로인지 (#23).
+/// 빌드 모드에서는 이 경로만 503 으로 막고 나머지는 그대로 서빙한다.
+fn is_store_dependent_path(norm_path: &str) -> bool {
+    norm_path == "/v1/laws"
+        || norm_path.starts_with("/v1/laws/")
+        || norm_path == "/v1/cases"
+        || norm_path.starts_with("/v1/cases/")
+        || norm_path == "/v1/findings"
+        || norm_path.starts_with("/v1/findings/")
+}
+
 /// 규범 파일을 모드에 맞게 적재한다.
 fn load_norms(
     store_dir: &Path,
@@ -3085,6 +3136,9 @@ pub struct ServeLoadOptions {
     pub norms_prefetch: Option<bool>,
     /// `KLAW_SERVE_VERIFY` (`fast` 기본 = 세대 검증 지문, `full` = 매번 전체 SHA-256).
     pub verify_mode: Option<StoreVerifyMode>,
+    /// `KLAW_SERVE_DEFER_STORE` (`off` 기본, `on` = 빌드 모드 #23).
+    /// CLI `--defer-store` 가 `Some(true)` 로 덮는다.
+    pub defer_store: Option<bool>,
 }
 
 pub struct ServeState {
@@ -3144,6 +3198,8 @@ pub struct ServeState {
     pub verify_full_sha256: bool,
     /// 지문 빠른 검증을 건너뛰고 전체 검증으로 간 사유(정상 지문이면 `None`).
     pub verify_seal_note: Option<String>,
+    /// 빌드 모드 (#23): 스토어 의존 질의를 503 으로 막고 파생 상태를 만들지 않는다.
+    pub store_deferred: bool,
 }
 
 impl ServeState {
@@ -3212,7 +3268,7 @@ impl ServeState {
     /// 그래프 백킹·규범 적재 방식을 모두 명시하는 기동. `None` 항목은 환경변수/기본값을 쓴다.
     pub fn load_with_serve_options(
         store_dir: &Path,
-        plane2: Option<Plane2Backend>,
+        mut plane2: Option<Plane2Backend>,
         openapi_path: Option<&Path>,
         opts: ServeLoadOptions,
     ) -> Result<Self, String> {
@@ -3226,7 +3282,19 @@ impl ServeState {
             norms_index,
             norms_prefetch,
             verify_mode,
+            defer_store,
         } = opts;
+        let store_deferred = match defer_store {
+            Some(v) => v,
+            None => defer_store_from_env()?,
+        };
+        // 빌드 모드에서는 Plane 2 백엔드를 보유하지 않는다 (#23). 호출자가 이미
+        // 적재한 스냅샷을 넘겨도 여기서 떨어뜨려 상주를 끝내고, health 의
+        // `plane2_pg_enabled` 가 질의 차단 상태와 어긋나지 않게 한다.
+        // (`main` 은 적재 자체를 건너뛰므로 이 경로는 라이브러리 호출자용 방어다.)
+        if store_deferred {
+            plane2 = None;
+        }
         let requested_mode = match graph_backing {
             Some(m) => m,
             None => graph_backing_mode_from_env()?,
@@ -3247,14 +3315,24 @@ impl ServeState {
             Some(v) => v,
             None => norms_index_from_env()?,
         };
-        let norms_mode_use = match norms_mode {
+        // 환경변수 오타는 빌드 모드에서도 기동 오류로 유지한다(기존 해석기 계약).
+        let norms_mode_requested = match norms_mode {
             Some(m) => m,
             None => norms_mode_from_env()?,
         };
-        let norms_prefetch_use = match norms_prefetch {
+        let norms_prefetch_requested = match norms_prefetch {
             Some(v) => v,
             None => norms_prefetch_from_env()?,
-        } && norms_mode_use == NormLoadMode::Lazy;
+        };
+        // 빌드 모드에서는 규범 전량 상주(eager)와 프리페치를 강제 해제한다 (#23).
+        let (norms_mode_use, norms_prefetch_use) = if store_deferred {
+            (NormLoadMode::Lazy, false)
+        } else {
+            (
+                norms_mode_requested,
+                norms_prefetch_requested && norms_mode_requested == NormLoadMode::Lazy,
+            )
+        };
         let norms = load_norms(
             store_dir,
             &manifest,
@@ -3263,9 +3341,15 @@ impl ServeState {
             norms_index_use,
         )?;
 
-        let raw_conflicts: Vec<StoredConflict> = match &manifest.conflicts_file {
-            Some(cf) => load_jsonl_vec(&store_dir.join(cf))?,
-            None => Vec::new(),
+        // 빌드 모드에서는 발견·인용 간선·약칭 적재를 건너뛴다 (#23).
+        // 해당 질의는 503 으로 막히므로 빈 값으로 둬도 침묵 오답이 되지 않는다.
+        let raw_conflicts: Vec<StoredConflict> = if store_deferred {
+            Vec::new()
+        } else {
+            match &manifest.conflicts_file {
+                Some(cf) => load_jsonl_vec(&store_dir.join(cf))?,
+                None => Vec::new(),
+            }
         };
         let snap_iso =
             normalize_date_str(&manifest.snap_date).unwrap_or_else(|| "2026-12-14".into());
@@ -3295,7 +3379,7 @@ impl ServeState {
             });
         }
         let structural_path = store_dir.join("structural_findings.jsonl");
-        if structural_path.is_file() {
+        if !store_deferred && structural_path.is_file() {
             let extra_rows: Vec<SupplementalFindingRow> = load_jsonl_vec(&structural_path)?;
             for row in extra_rows {
                 if row.law_a.trim().is_empty() {
@@ -3331,13 +3415,15 @@ impl ServeState {
             }
         }
         let citation_edges_path = store_dir.join("citation_edges.jsonl");
-        let citation_edges: Vec<CitationEdgeRow> = if citation_edges_path.is_file() {
+        let citation_edges: Vec<CitationEdgeRow> = if !store_deferred
+            && citation_edges_path.is_file()
+        {
             load_jsonl_vec(&citation_edges_path)?
         } else {
             Vec::new()
         };
         if let Some(Plane2Backend::Snapshot(snap)) = &plane2 {
-            if findings.is_empty() && !snap.findings.is_empty() {
+            if !store_deferred && findings.is_empty() && !snap.findings.is_empty() {
                 findings = snap.findings.clone();
             }
         }
@@ -3345,7 +3431,12 @@ impl ServeState {
         let findings = dedup_findings(findings);
 
         let mut abrv_to_law_id = BTreeMap::new();
-        for a in load_abbreviations_if_present(store_dir, &manifest) {
+        let abbreviations = if store_deferred {
+            Vec::new()
+        } else {
+            load_abbreviations_if_present(store_dir, &manifest)
+        };
+        for a in abbreviations {
             let folded = dot_fold(&a.abrv);
             if !folded.is_empty() {
                 abrv_to_law_id.entry(folded).or_insert_with(|| a.law_id.clone());
@@ -3420,6 +3511,7 @@ impl ServeState {
             verify_effective: verify_report.effective,
             verify_full_sha256: verify_report.full_sha256,
             verify_seal_note: verify_report.seal_note,
+            store_deferred,
         };
         Ok(state)
     }
@@ -3448,6 +3540,9 @@ impl ServeState {
     /// 누가 먼저 만들든 [`Self::law_derived`] 는 같은 결과를 한 번만 만든다. 이 호출이 없거나
     /// 만들기 전에 요청이 오면 첫 요청이 그 비용을 낸다.
     pub fn spawn_warm_law_derived(self: &Arc<Self>) {
+        if self.store_deferred {
+            return;
+        }
         let state = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("klaw-law-derived".into())
@@ -3743,6 +3838,7 @@ impl ServeState {
                 .worker_leases_released_total
                 .load(Ordering::Relaxed),
             plane2_mode,
+            store_deferred: self.store_deferred,
             psql,
             graph_backing_kind: self.graph_backing_kind,
             graph_backing_requested: self.graph_backing_requested,
@@ -3768,8 +3864,19 @@ impl ServeState {
 
     /// `/metrics` Prometheus 출력. 요청 카운터 + Phase 5E 통합 관측 지표.
     pub fn build_prometheus(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = self.metrics.render_prometheus(self.manifest.version);
         self.build_observability().append_prometheus(&mut out);
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_store_deferred Build mode: store queries rejected with 503 (#23)."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_store_deferred gauge");
+        let _ = writeln!(
+            out,
+            "klaw_serve_store_deferred {}",
+            u8::from(self.store_deferred)
+        );
         out
     }
 
@@ -3837,6 +3944,7 @@ impl ServeState {
         });
 
         json!({
+            "store_deferred": self.store_deferred,
             "uptime_sec": uptime_sec,
             "requests_total": requests_total,
             "errors_total": errors_total,
@@ -5648,6 +5756,17 @@ fn handle_request_inner(
     raw_query: Option<&str>,
     body: &[u8],
 ) -> HttpResponse {
+    // 빌드 모드 (#23): 스토어 의존 질의는 파생 상태를 만들지 않고 명시 거부한다.
+    // 빈 결과로 숨기지 않는다(INV-03). OPTIONS 도 예외가 아니다 — 스토어 경로는
+    // 메서드와 무관하게 503 이라는 계약을 그대로 지킨다. 워커·상태 경로는 아래로 흐른다.
+    if state.store_deferred && is_store_dependent_path(norm_path) {
+        return HttpResponse::err(
+            503,
+            "store_deferred",
+            "빌드 모드(--defer-store)에서는 스토어 질의를 서빙하지 않습니다",
+        );
+    }
+
     if method == "OPTIONS" {
         return HttpResponse {
             status: 204,
@@ -6381,6 +6500,7 @@ fn handle_request_inner(
                 plane1_generation: state.manifest.version,
                 snap_date: snap,
                 plane2_pg_enabled: state.plane2.is_some(),
+                store_deferred: state.store_deferred,
             },
         );
     }
@@ -12720,6 +12840,123 @@ done
         }
         assert!(results.iter().all(|n| *n == results[0]), "동시 호출 결과가 다르다: {results:?}");
         assert_eq!(st.law_search_index().unwrap().len(), idx_len);
+    }
+
+    /// #23 빌드 모드: 스토어 의존 질의는 503 으로 막히고 파생 상태가 만들어지지 않으며,
+    /// 워커·상태 경로는 그대로 서빙한다. 기본 모드 대조군은 같은 질의가 200 이다(INV-10).
+    #[test]
+    fn defer_store_blocks_store_queries_but_serves_workers_and_status() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_defer_store_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let (store_dir, snap) = build_fixture_store_and_plane2(&dir);
+
+        // Plane 2 스냅샷을 넘겨도 빌드 모드는 보유하지 않는다 (#23).
+        let st = ServeState::load_with_serve_options(
+            &store_dir,
+            Some(Plane2Backend::Snapshot(snap.clone())),
+            None,
+            ServeLoadOptions {
+                defer_store: Some(true),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(st.store_deferred);
+        assert!(st.plane2.is_none(), "빌드 모드는 Plane 2 를 보유하지 않는다");
+        assert!(st.findings.is_empty(), "빌드 모드는 발견 적재를 건너뛴다");
+
+        for path in [
+            "/v1/laws?limit=5",
+            "/v1/laws/law%3A001",
+            "/v1/laws/law%3A001/articles",
+            "/v1/cases",
+            "/v1/cases/law%3A001",
+            "/v1/findings",
+            "/v1/findings/1",
+            "/v1/findings/summary",
+            "/v1/laws/law%3A001/impact",
+            "/v1/laws/law%3A001/shortest-path?from_law_id=law%3A002",
+            "/v1/laws/law%3A001/graph",
+            "/v1/laws/law%3A001/citations",
+            "/v1/laws/law%3A001/delegations",
+            "/v1/laws/law%3A001/norms",
+            "/v1/laws/law%3A001/timeline",
+        ] {
+            let r = handle_request(&st, "GET", path);
+            assert_eq!(r.status, 503, "{path} 는 빌드 모드에서 503 이어야 한다");
+            assert!(
+                String::from_utf8_lossy(&r.body).contains("store_deferred"),
+                "{path} 응답에 store_deferred 가 없다"
+            );
+        }
+        assert!(
+            !st.law_derived_initialized(),
+            "막힌 질의가 파생 상태를 만들었다"
+        );
+
+        // 워커·상태 경로는 빌드 모드에서도 동작한다.
+        let r_health = handle_request(&st, "GET", "/v1/health");
+        assert_eq!(r_health.status, 200);
+        let health: HealthStatus = serde_json::from_slice(&r_health.body).unwrap();
+        assert!(health.store_deferred);
+        assert!(
+            !health.plane2_pg_enabled,
+            "차단 중인데 Plane 2 활성으로 보고하면 안 된다"
+        );
+        // OPTIONS 도 스토어 경로는 503, 상태 경로는 204 다 (#23 계약).
+        assert_eq!(handle_request(&st, "OPTIONS", "/v1/laws").status, 503);
+        assert_eq!(handle_request(&st, "OPTIONS", "/v1/health").status, 204);
+        // metrics summary 만 봐도 빌드 모드를 알 수 있어야 한다.
+        let summary = st.build_metrics_summary();
+        assert_eq!(summary["store_deferred"], json!(true));
+        assert_eq!(summary["observability"]["store_deferred"], json!(true));
+        assert_eq!(handle_request(&st, "GET", "/v1/metrics/summary").status, 200);
+        assert_eq!(handle_request(&st, "GET", "/v1/workers").status, 200);
+        assert_eq!(handle_request(&st, "GET", "/v1/pipeline/status").status, 200);
+        assert_eq!(handle_request(&st, "GET", "/metrics").status, 200);
+        assert!(st
+            .build_prometheus()
+            .contains("klaw_serve_store_deferred 1"));
+        assert!(!st.law_derived_initialized());
+
+        // 대조군: 기본 모드는 같은 스토어 질의가 200 이고, 발견을 실제로 적재하며 지표가 0 이다.
+        // (적재 건너뜀 단언이 공허하지 않도록 대조군의 비어 있지 않음을 고정한다 — INV-03/10)
+        let st2 =
+            ServeState::load(&store_dir, Some(Plane2Backend::Snapshot(snap)), None).unwrap();
+        assert!(!st2.store_deferred);
+        assert!(st2.plane2.is_some(), "대조군 기본 모드는 Plane 2 를 보유한다");
+        assert_eq!(handle_request(&st2, "OPTIONS", "/v1/laws").status, 204);
+        let summary2 = st2.build_metrics_summary();
+        assert_eq!(summary2["store_deferred"], json!(false));
+        assert_eq!(summary2["observability"]["store_deferred"], json!(false));
+        assert!(
+            !st2.findings.is_empty(),
+            "대조군 기본 모드는 발견을 적재해야 한다"
+        );
+        assert_eq!(handle_request(&st2, "GET", "/v1/laws?limit=5").status, 200);
+        assert!(st2
+            .build_prometheus()
+            .contains("klaw_serve_store_deferred 0"));
+    }
+
+    /// #23: `KLAW_SERVE_DEFER_STORE` 해석 — 기본 꺼짐, on 계열만 켜짐, 오타는 기동 오류.
+    #[test]
+    fn defer_store_env_resolver_defaults_off_and_rejects_typos() {
+        assert_eq!(resolve_defer_store_env(None), Ok(false));
+        assert_eq!(resolve_defer_store_env(Some("")), Ok(false));
+        assert_eq!(resolve_defer_store_env(Some("off")), Ok(false));
+        assert_eq!(resolve_defer_store_env(Some("on")), Ok(true));
+        assert_eq!(resolve_defer_store_env(Some(" TRUE ")), Ok(true));
+        assert!(resolve_defer_store_env(Some("deferred")).is_err());
+        assert!(is_store_dependent_path("/v1/laws"));
+        assert!(is_store_dependent_path("/v1/cases/law%3A001"));
+        assert!(!is_store_dependent_path("/v1/workers"));
+        assert!(!is_store_dependent_path("/v1/health"));
+        assert!(!is_store_dependent_path("/v1/pipeline/status"));
     }
 
     /// S3: 파생 상태를 만들다 실패하면(매니페스트 JSONL 파싱 불가·파일 누락) 숨기지 않고
