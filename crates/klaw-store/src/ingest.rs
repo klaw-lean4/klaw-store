@@ -1758,7 +1758,16 @@ pub fn ingest_build_dir_with_options(
             let rels_valid = [ls_f, pr_f, sf_f, pk_f, ix_f]
                 .into_iter()
                 .all(|f| validate_rel_filename(f).is_ok());
-            if rels_valid {
+            // 이전 세대를 만든 적재 코드 의미 해시가 현 코드와 다르면(구 세대 포함) 파생 슬라이스
+            // (provenance·unit_surfaces·유닛 키)를 승계하지 않고 전수 파싱한다. 코드 변경 후에도
+            // 구 파생물을 재사용하면 콜드 적재와 달라지는 과소 무효화가 된다 (#18, INV-06).
+            let src_hash_match = pm.ingest_src_hash.as_deref() == Some(INGEST_SRC_HASH);
+            if rels_valid && !src_hash_match {
+                eprintln!(
+                    "[주의] klaw-store: 이전 세대 적재 코드 해시 불일치로 슬라이스 승계 없이 전체 병렬 파싱합니다"
+                );
+            }
+            if rels_valid && src_hash_match {
                 let try_load = (|| -> Result<PrevDeltaBaseline, String> {
                     let ls_bytes =
                         fs::read(store_dir.join(ls_f)).map_err(|e| format!("{ls_f}: {e}"))?;
@@ -2407,6 +2416,7 @@ pub fn ingest_build_dir_with_options(
                 .as_deref()
                 .map(|b| (cases_vec.len(), b)),
             law_slices_prewritten: Some(law_slices_prewritten),
+            ingest_src_hash: Some(INGEST_SRC_HASH.to_string()),
             ingest_fingerprint: Some(ingest_fp),
             ..Default::default()
         },
@@ -2885,6 +2895,7 @@ pub fn merge_sub_stores(
             cases_bytes: merged_cases_bytes
                 .as_deref()
                 .map(|b| (merged_cases_vec.len(), b)),
+            ingest_src_hash: Some(INGEST_SRC_HASH.to_string()),
             ingest_fingerprint: Some(merge_fp),
             ..Default::default()
         },
@@ -4239,6 +4250,38 @@ mod tests {
         let m_cold_dir = root.join("multi_store_cold");
         let mv2_cold = ingest_build_dir_with_kind(&multi_out, &m_cold_dir, Some("2026-12-20"), Some("ordin")).unwrap();
         assert_manifest_hashes_zero_diff(&mv2_delta, &mv2_cold, "multi-root same-byte-len delta vs cold");
+        crate::manifest::verify_store(&m_store_delta).unwrap();
+        assert_eq!(mv2_delta.ingest_src_hash.as_deref(), Some(INGEST_SRC_HASH));
+
+        // [음성 대조 6: 이전 세대가 다른 적재 코드로 만들어졌으면 슬라이스 승계 금지]
+        // manifest의 ingest_src_hash만 구 코드 값으로 되돌리고 p00 1파일을 수정하면,
+        // 미변경 p01까지 전수 파싱(2파일 열람)해야 하며 결과는 콜드와 0-Diff여야 한다.
+        let mv2_manifest_path = m_store_delta.join("manifest.v2.json");
+        let mut mv2_manifest: Value =
+            serde_json::from_slice(&fs::read(&mv2_manifest_path).unwrap()).unwrap();
+        mv2_manifest["ingest_src_hash"] = Value::String("KLW_INGEST_SRC_stale_code".into());
+        fs::write(
+            &mv2_manifest_path,
+            serde_json::to_vec(&mv2_manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            p00.join("sem/10100.jsonl"),
+            "{\"_meta\":true,\"version\":\"v1\"}\n{\"law\":\"10100\",\"art\":1000,\"unit\":\"text\",\"text\":\"샤드 조항 본문.\",\"ok\":true,\"mod\":\"PRO\"}\n",
+        )
+        .unwrap();
+        sync_sem_manifest_from_disk(&p00.join("sem"));
+        SEM_FILE_OPENS.with(|c| c.set(0));
+        let mv3_full = ingest_build_dir_with_kind(&multi_out, &m_store_delta, Some("2026-12-20"), Some("ordin")).unwrap();
+        assert_eq!(mv3_full.version, 3);
+        assert_eq!(
+            SEM_FILE_OPENS.with(|c| c.get()),
+            2,
+            "stale ingest code hash must disable slice inheritance and parse all sem files"
+        );
+        let m_cold3_dir = root.join("multi_store_cold3");
+        let mv3_cold = ingest_build_dir_with_kind(&multi_out, &m_cold3_dir, Some("2026-12-20"), Some("ordin")).unwrap();
+        assert_manifest_hashes_zero_diff(&mv3_full, &mv3_cold, "stale code hash full parse vs cold");
         crate::manifest::verify_store(&m_store_delta).unwrap();
 
         let _ = fs::remove_dir_all(&root);

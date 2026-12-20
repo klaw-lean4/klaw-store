@@ -96,6 +96,10 @@ pub struct StoreManifest {
     pub law_slices_file: Option<String>,
     #[serde(default)]
     pub law_slices_sha256: Option<String>,
+    /// 이 세대를 만든 적재 코드 의미 해시(`INGEST_SRC_HASH`, #18). 이전 세대 슬라이스 승계는
+    /// 현 코드 해시와 일치할 때만 허용한다. 없는 세대(구 세대)는 승계 없이 전수 파싱한다.
+    #[serde(default)]
+    pub ingest_src_hash: Option<String>,
     #[serde(default)]
     pub ingest_fingerprint: Option<String>,
 }
@@ -121,6 +125,7 @@ pub struct ExtraStoreFiles<'a> {
     pub abbreviations_bytes: Option<&'a [u8]>,
     pub cases_bytes: Option<(usize, &'a [u8])>,
     pub law_slices_prewritten: Option<(String, String)>,
+    pub ingest_src_hash: Option<String>,
     pub ingest_fingerprint: Option<String>,
 }
 
@@ -439,6 +444,7 @@ pub fn commit_generation_full(
         cases_count,
         law_slices_file,
         law_slices_sha256,
+        ingest_src_hash: extra.ingest_src_hash,
         ingest_fingerprint: extra.ingest_fingerprint,
     };
 
