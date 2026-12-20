@@ -6,7 +6,7 @@ use crate::law_slices::{
     write_shifted_surface_lines, LawSliceEntry, LawSliceIndex, LawSliceKeyEntry,
 };
 use crate::manifest::{
-    commit_generation_full, load_current_manifest, load_current_manifest_raw,
+    commit_generation_full, load_current_manifest_raw,
     next_generation_version, open_store_fast, validate_rel_filename, ExtraStoreFiles,
     LawManifestRow, PrewrittenArtifact, StoreManifest,
 };
@@ -2973,7 +2973,7 @@ mod tests {
         assert_ne!(m2.ingest_fingerprint, m1.ingest_fingerprint);
 
         // 세대 적재는 `law_id -> offset` 색인(`norms.v{N}.idx`)을 함께 쓴다(로드맵 N3 후속).
-        let cur = load_current_manifest(&store_dir).unwrap();
+        let cur = crate::manifest::load_current_manifest(&store_dir).unwrap();
         let nidx = cur
             .norms_idx_file
             .clone()
