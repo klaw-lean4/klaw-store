@@ -36,6 +36,8 @@ paths:
                 $ref: "#/components/schemas/LawVersion"
         "404":
           description: 해당 기준일에 유효한 법령 없음
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/laws/{law_id}/articles:
     get:
       operationId: listLawArticles
@@ -52,6 +54,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/ArticleItem"
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/laws/{law_id}/impact:
     get:
       operationId: getImpactClosure
@@ -66,6 +70,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ImpactClosureResponse"
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/laws/{law_id}/shortest-path:
     get:
       operationId: getShortestImpactPath
@@ -95,6 +101,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/ImpactHop"
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/findings:
     get:
       operationId: listVerifyFindings
@@ -135,6 +143,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/VerifyFinding"
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/cases:
     get:
       operationId: searchCases
@@ -167,6 +177,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CaseListResponse"
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/cases/{law_id}:
     get:
       operationId: getCaseDetail
@@ -182,6 +194,8 @@ paths:
                 $ref: "#/components/schemas/CaseDetail"
         "404":
           description: 해당 판례 없음
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/findings/{finding_id}:
     get:
       operationId: getVerifyFinding
@@ -204,6 +218,8 @@ paths:
           description: 발견 id 형식 오류
         "404":
           description: 발견 없음
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/workers/{worker_id}:
     delete:
       operationId: deleteWorkerNode
@@ -568,6 +584,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/LawVersion"
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/laws/{law_id}/graph:
     get:
       operationId: getLawGraph
@@ -588,6 +606,8 @@ paths:
                 $ref: "#/components/schemas/LawGraphResponse"
         "404":
           description: 해당 법령 없음
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/laws/{law_id}/citations:
     get:
       operationId: listLawCitations
@@ -604,6 +624,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/LawRelationEdge"
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/laws/{law_id}/delegations:
     get:
       operationId: listLawDelegations
@@ -620,6 +642,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/LawRelationEdge"
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/laws/{law_id}/norms:
     get:
       operationId: listLawNorms
@@ -635,6 +659,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/StoredNormItem"
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/laws/{law_id}/timeline:
     get:
       operationId: getLawTimeline
@@ -650,6 +676,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/LawVersion"
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/findings/summary:
     get:
       operationId: getFindingsSummary
@@ -661,6 +689,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/FindingsSummary"
+        "503":
+          $ref: "#/components/responses/StoreDeferred"
   /v1/stats:
     get:
       operationId: getStoreStats
@@ -695,6 +725,23 @@ paths:
               schema:
                 $ref: "#/components/schemas/VersionInfo"
 components:
+  responses:
+    StoreDeferred:
+      description: >-
+        빌드 모드(`--defer-store` / `KLAW_SERVE_DEFER_STORE=on`)에서는 스토어
+        의존 질의를 서빙하지 않는다 (#23). 빈 결과가 아니라 이 503 으로 명시
+        거부하며, 워커·health·metrics·pipeline status 경로는 그대로 동작한다.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error, message]
+            properties:
+              error:
+                type: string
+                enum: [store_deferred]
+              message:
+                type: string
   parameters:
     JobIdParam:
       name: job_id
@@ -731,6 +778,12 @@ components:
           type: string
         plane2_pg_enabled:
           type: boolean
+        store_deferred:
+          type: boolean
+          description: >
+            빌드 모드(`--defer-store` / `KLAW_SERVE_DEFER_STORE=on`)로 기동해
+            스토어 의존 질의(`/v1/laws*`, `/v1/cases*`, `/v1/findings*`)가
+            503 `store_deferred` 로 거부되는 상태 (#23). 기본값 false.
     LawVersion:
       type: object
       required: [mst, law_id, kind, level, name, effective, valid]
