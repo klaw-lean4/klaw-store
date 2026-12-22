@@ -251,12 +251,8 @@ fn case_meta_fingerprint(meta_dir: &Path) -> Result<String, String> {
             .par_iter()
             .map(|(nm, xp)| -> Result<(String, u64, [u8; 32]), String> {
                 let mut f = open_input(xp).map_err(|e| format!("{}: {e}", xp.display()))?;
-                let mut inner = Sha256::new();
-                let len = std::io::copy(&mut f, &mut inner)
+                let (len, arr) = crate::sha256_reader_streaming(&mut f)
                     .map_err(|e| format!("{}: {e}", xp.display()))?;
-                let d = inner.finalize();
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&d);
                 Ok((nm.clone(), len, arr))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -552,13 +548,18 @@ fn read_jsonl_for_each(path: &Path, mut f: impl FnMut(Value) -> Result<(), Strin
 
 fn hash_file_into(outer: &mut Sha256, label: &str, path: &Path) -> Result<(), String> {
     let mut f = open_input(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let len = f.metadata().map_err(|e| e.to_string())?.len();
-    let mut inner = Sha256::new();
-    std::io::copy(&mut f, &mut inner).map_err(|e| format!("{}: {e}", path.display()))?;
-    let digest = inner.finalize();
+    let meta_len = f.metadata().map_err(|e| e.to_string())?.len();
+    let (read_len, digest) =
+        crate::sha256_reader_streaming(&mut f).map_err(|e| format!("{}: {e}", path.display()))?;
+    if read_len != meta_len {
+        return Err(format!(
+            "{}: 파일 크기가 해싱 중 변경됨 (metadata {meta_len} != read {read_len})",
+            path.display()
+        ));
+    }
     outer.update(label.as_bytes());
     outer.update(b"\0");
-    outer.update(len.to_le_bytes());
+    outer.update(meta_len.to_le_bytes());
     outer.update(digest);
     Ok(())
 }
@@ -956,12 +957,8 @@ fn hash_dir_with_manifest_or_fallback(
         .par_iter()
         .map(|(fname, fp, _, _)| -> Result<(String, u64, [u8; 32]), String> {
             let mut f = open_input(fp).map_err(|e| format!("{}: {e}", fp.display()))?;
-            let mut inner = Sha256::new();
-            let len = std::io::copy(&mut f, &mut inner)
+            let (len, arr) = crate::sha256_reader_streaming(&mut f)
                 .map_err(|e| format!("{}: {e}", fp.display()))?;
-            let d = inner.finalize();
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&d);
             Ok((fname.clone(), len, arr))
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -1892,17 +1889,10 @@ pub fn ingest_build_dir_with_options(
             let Ok(mut f) = File::open(store_dir.join(rel)) else {
                 return false;
             };
-            let mut h = Sha256::new();
-            if std::io::copy(&mut f, &mut h).is_err() {
+            let Ok((_, digest)) = crate::sha256_reader_streaming(&mut f) else {
                 return false;
-            }
-            let d = h.finalize();
-            let mut got = String::with_capacity(64);
-            for b in d {
-                use std::fmt::Write as _;
-                let _ = write!(&mut got, "{b:02x}");
-            }
-            got == exp
+            };
+            crate::sha256_digest_to_hex(&digest) == exp
         };
         let sealed_ok = seal::check_seal(store_dir, pm.version, pm_file, pm, pm_bytes).is_ok();
 

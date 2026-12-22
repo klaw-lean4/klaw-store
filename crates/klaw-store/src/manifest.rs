@@ -143,15 +143,9 @@ fn sha256_bytes(data: &[u8]) -> String {
 
 fn sha256_file_streaming(path: &Path) -> Result<String, String> {
     let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h).map_err(|e| format!("{}: {e}", path.display()))?;
-    let d = h.finalize();
-    let mut s = String::with_capacity(64);
-    for b in d {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    Ok(s)
+    let (_, digest) =
+        crate::sha256_reader_streaming(&mut f).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(crate::sha256_digest_to_hex(&digest))
 }
 
 fn write_fsync(path: &Path, data: &[u8]) -> Result<(), String> {

@@ -5,7 +5,6 @@ use crate::key::{Provenance12, UnitIrKey};
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -84,15 +83,9 @@ pub struct PackBuildStats {
 
 fn sha256_file_streaming(path: &Path) -> Result<String, String> {
     let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h).map_err(|e| format!("{}: {e}", path.display()))?;
-    let d = h.finalize();
-    let mut s = String::with_capacity(64);
-    for b in d {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    Ok(s)
+    let (_, digest) =
+        crate::sha256_reader_streaming(&mut f).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(crate::sha256_digest_to_hex(&digest))
 }
 
 /// 내용주소 Unit IR 묶음을 중복 제거(1x 쓰기 증폭)하여 불변 `.pack` + 정렬 `.idx` 세대 파일로 기록한다.
