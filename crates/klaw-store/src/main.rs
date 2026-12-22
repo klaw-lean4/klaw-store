@@ -626,7 +626,76 @@ mod tests {
         let lock_store_dep = lock_v1.replace("checksum = \"1111\"", "checksum = \"2222\"");
         std::fs::write(tmp.join("Cargo.lock"), &lock_store_dep).unwrap();
         let h_lock2 = run_sig(&tmp).unwrap();
-        let _ = std::fs::remove_dir_all(&tmp);
         assert_ne!(h_lock1, h_lock2, "klaw-store transitive Cargo.lock update must update ingest hash");
+
+        // 양성·음성 대조 (#29): 워크스페이스 레이아웃(ws/crates/klaw-store)에서 루트 Cargo.toml·rust-toolchain.toml
+        // 의미 변경은 해시를 회전시키고, 루트 TOML 주석/공백 변경은 해시를 보존해야 함
+        let ws_crate = tmp.join("ws/crates/klaw-store");
+        std::fs::create_dir_all(ws_crate.join("src")).unwrap();
+        for f in [
+            "ingest.rs",
+            "law_slices.rs",
+            "manifest.rs",
+            "pack.rs",
+            "norms_idx.rs",
+            "search_idx.rs",
+            "graph.rs",
+            "key.rs",
+            "seal.rs",
+            "main.rs",
+            "lib.rs",
+        ] {
+            std::fs::write(ws_crate.join("src").join(f), "pub fn base() -> u32 { 1 }\n").unwrap();
+        }
+        std::fs::write(
+            ws_crate.join("Cargo.toml"),
+            "[package]\nname = \"klaw-store\"\nversion.workspace = true\n[dependencies]\nserde.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("ws/Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n[workspace.dependencies]\nserde = { version = \"1.0\", features = [\"derive\"] }\n[profile.release]\noverflow-checks = true\ndebug-assertions = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("ws/rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("ws/Cargo.lock"), lock_v1).unwrap();
+        let h_ws1 = run_sig(&ws_crate).unwrap();
+
+        // NEG: 루트 Cargo.toml·rust-toolchain.toml 주석 변경은 해시 불변
+        std::fs::write(
+            tmp.join("ws/Cargo.toml"),
+            "# root comment\n[workspace]\nmembers = [\"crates/*\"] # inline\nresolver = \"2\"\n[workspace.dependencies]\nserde = { version = \"1.0\", features = [\"derive\"] }\n[profile.release]\noverflow-checks = true\ndebug-assertions = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("ws/rust-toolchain.toml"),
+            "# tc comment\n[toolchain]\nchannel = \"1.100.1\"\n",
+        )
+        .unwrap();
+        let h_ws_comment = run_sig(&ws_crate).unwrap();
+        assert_eq!(h_ws1, h_ws_comment, "workspace root TOML comment changes must preserve ingest hash");
+
+        // POS 1: 루트 [workspace.dependencies] 피처 변경 시 해시 회전
+        std::fs::write(
+            tmp.join("ws/Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n[workspace.dependencies]\nserde = { version = \"1.0\", features = [\"derive\", \"rc\"] }\n[profile.release]\noverflow-checks = true\ndebug-assertions = true\n",
+        )
+        .unwrap();
+        let h_ws_feat = run_sig(&ws_crate).unwrap();
+        assert_ne!(h_ws1, h_ws_feat, "workspace.dependencies feature change must rotate ingest hash");
+
+        // POS 2: rust-toolchain.toml 채널 변경 시 해시 회전
+        std::fs::write(
+            tmp.join("ws/rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.2\"\n",
+        )
+        .unwrap();
+        let h_ws_tc = run_sig(&ws_crate).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_ne!(h_ws_feat, h_ws_tc, "rust-toolchain.toml channel change must rotate ingest hash");
     }
 }

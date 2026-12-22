@@ -1,14 +1,26 @@
 [package]
 name = "klaw-store"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.100"
+publish = false
+license.workspace = true
+repository.workspace = true
 description = "Klaw Plane 1 canonical store: 13-axis key, 12B provenance, Unit IR packfile, 2-res CSR/CSC graph, atomic manifest (#388)"
+autobins = false
+
+[lib]
+name = "klaw_store"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-store"
+path = "src/main.rs"
 
 [dependencies]
-flate2 = "1.0"
-rayon = "1.12"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.10"
-memmap2 = "=0.9.12"
+flate2.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

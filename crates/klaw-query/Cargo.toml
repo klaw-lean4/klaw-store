@@ -1,16 +1,25 @@
 [package]
 name = "klaw-query"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.100"
+publish = false
+license.workspace = true
+repository.workspace = true
 description = "Klaw Plane 1 query CLI (kq): graph queries, 0-FN impact analysis, Korean dot_fold/2-gram search (#388)"
+autobins = false
+
+[lib]
+name = "klaw_query"
+path = "src/lib.rs"
 
 [[bin]]
 name = "kq"
 path = "src/main.rs"
 
 [dependencies]
-klaw-store = { path = "../klaw-store" }
-ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
-rayon = "1"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+klaw-store.workspace = true
+ksem-front.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
