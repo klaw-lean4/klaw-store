@@ -821,17 +821,14 @@ dependencies = [
 [[package]]
 name = "klaw-xml"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.1#a7d80a264507d6d41f9cc3a501ed2f58f3a134d3"
+source = "git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.0#d97f26cc2f6849d2defad3a63bb6b5824ff64af8"
 dependencies = [
  "encoding_rs",
- "klaw-spec",
  "md-5",
  "quick-xml",
  "rayon",
  "regex",
  "roxmltree 0.20.0",
- "serde",
- "serde_json",
  "sha2",
 ]
 
