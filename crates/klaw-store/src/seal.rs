@@ -181,21 +181,15 @@ fn stat_fields(meta: &fs::Metadata) -> (u64, u64, i64, i64) {
 
 fn compute_full_file_sha256(path: &Path, expected_size: u64) -> Result<String, String> {
     let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut h = Sha256::new();
-    let n = std::io::copy(&mut f, &mut h).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (n, digest) =
+        crate::sha256_reader_streaming(&mut f).map_err(|e| format!("{}: {e}", path.display()))?;
     if n != expected_size {
         return Err(format!(
             "{} 크기가 전체 해싱 중 달라졌습니다: 지문 {expected_size} != 실제 {n}",
             path.display()
         ));
     }
-    let d = h.finalize();
-    let mut s = String::with_capacity(64);
-    for b in d {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    Ok(s)
+    Ok(crate::sha256_digest_to_hex(&digest))
 }
 
 /// 파일 크기로부터 표본 블록 위치 `(offset, len)` 를 결정적으로 고른다.
