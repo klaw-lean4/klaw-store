@@ -6,8 +6,9 @@ use crate::law_slices::{
     write_shifted_surface_lines, LawSliceEntry, LawSliceIndex, LawSliceKeyEntry,
 };
 use crate::manifest::{
-    commit_generation_full, load_current_manifest_raw, next_generation_version, open_store_fast,
-    validate_rel_filename, ExtraStoreFiles, LawManifestRow, PrewrittenArtifact, StoreManifest,
+    commit_generation_full, load_current_manifest_raw,
+    next_generation_version, open_store_fast, validate_rel_filename, ExtraStoreFiles,
+    LawManifestRow, PrewrittenArtifact, StoreManifest,
 };
 use crate::norms_idx::NormIndexBuilder;
 use crate::pack::{
@@ -131,25 +132,15 @@ pub fn collect_case_meta(meta_dir: &Path) -> Result<Vec<StoredCaseMeta>, String>
     collect_case_meta_with_jobs(meta_dir, jobs)
 }
 
-fn collect_case_meta_with_jobs(
-    meta_dir: &Path,
-    jobs: usize,
-) -> Result<Vec<StoredCaseMeta>, String> {
+fn collect_case_meta_with_jobs(meta_dir: &Path, jobs: usize) -> Result<Vec<StoredCaseMeta>, String> {
     let body_dir = meta_dir.join("body");
-    let scan_dir = if body_dir.is_dir() {
-        body_dir
-    } else {
-        meta_dir.to_path_buf()
-    };
+    let scan_dir = if body_dir.is_dir() { body_dir } else { meta_dir.to_path_buf() };
     let mut files: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(&scan_dir)
         .map_err(|e| format!("판례 메타 디렉터리 읽기 실패 {}: {e}", scan_dir.display()))?
     {
         let entry = entry.map_err(|e| {
-            format!(
-                "판례 메타 디렉터리 항목 읽기 실패 {}: {e}",
-                scan_dir.display()
-            )
+            format!("판례 메타 디렉터리 항목 읽기 실패 {}: {e}", scan_dir.display())
         })?;
         let p = entry.path();
         if p.extension().and_then(|s| s.to_str()) == Some("xml") {
@@ -214,10 +205,7 @@ fn collect_case_meta_with_jobs(
             .collect();
         handles
             .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err("판례 메타 수집 스레드 패닉".to_string()))
-            })
+            .map(|h| h.join().unwrap_or_else(|_| Err("판례 메타 수집 스레드 패닉".to_string())))
             .collect()
     });
     let mut by_id: BTreeMap<String, StoredCaseMeta> = BTreeMap::new();
@@ -342,11 +330,7 @@ fn collect_abbreviations_from_sources(
             if raw_lid.is_empty() || abrv.is_empty() {
                 return Ok(());
             }
-            let bare_id = raw_lid
-                .split(':')
-                .next_back()
-                .unwrap_or(&raw_lid)
-                .to_string();
+            let bare_id = raw_lid.split(':').next_back().unwrap_or(&raw_lid).to_string();
             let law_id = if law_map.contains_key(&raw_lid) {
                 raw_lid.clone()
             } else if let Some(mapped) = bare_to_law_id.get(&bare_id) {
@@ -478,11 +462,7 @@ fn fnv1a32_nonzero(s: &str) -> u32 {
         h ^= b as u32;
         h = h.wrapping_mul(0x0100_0193);
     }
-    if h == 0 {
-        1
-    } else {
-        h
-    }
+    if h == 0 { 1 } else { h }
 }
 
 fn mod_code(m: &str) -> u8 {
@@ -531,8 +511,8 @@ fn fail_reason_code(r: &str) -> u8 {
 /// 표면 텍스트에서 빠른 17-비트 조사·어미 특징 마스크를 결정적으로 추출한다.
 fn quick_term_mask(text: &str) -> u32 {
     const SUFS: &[&str] = &[
-        "은", "는", "이", "가", "을", "를", "에", "에서", "으로", "로", "의", "와", "과", "나",
-        "이나", "및", "또는",
+        "은", "는", "이", "가", "을", "를", "에", "에서", "으로", "로", "의", "와", "과",
+        "나", "이나", "및", "또는",
     ];
     let mut mask = 0u32;
     for tok in text.split_whitespace() {
@@ -549,10 +529,7 @@ fn quick_term_mask(text: &str) -> u32 {
     mask
 }
 
-fn read_jsonl_for_each(
-    path: &Path,
-    mut f: impl FnMut(Value) -> Result<(), String>,
-) -> Result<(), String> {
+fn read_jsonl_for_each(path: &Path, mut f: impl FnMut(Value) -> Result<(), String>) -> Result<(), String> {
     if !path.is_file() {
         return Ok(());
     }
@@ -642,9 +619,7 @@ pub(crate) fn with_untrusted_stat_for_test<T>(f: impl FnOnce() -> T) -> T {
 }
 
 fn is_lower_hex64(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 fn decode_lower_hex64(s: &str) -> Option<[u8; 32]> {
@@ -694,12 +669,7 @@ pub(crate) fn portable_file_stat_id(meta: &fs::Metadata) -> FileStatId {
                 .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
         })
         .unwrap_or(0);
-    (
-        0,
-        0,
-        mtime_ns,
-        i64::try_from(meta.len()).unwrap_or(i64::MAX),
-    )
+    (0, 0, mtime_ns, i64::try_from(meta.len()).unwrap_or(i64::MAX))
 }
 
 #[cfg(unix)]
@@ -708,12 +678,8 @@ fn unix_file_stat_id(meta: &fs::Metadata) -> FileStatId {
     (
         meta.dev(),
         meta.ino(),
-        meta.mtime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(meta.mtime_nsec()),
-        meta.ctime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(meta.ctime_nsec()),
+        meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec()),
+        meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec()),
     )
 }
 
@@ -765,8 +731,8 @@ fn try_verified_manifest_meta(
     disk_entries: &[(String, PathBuf, u64, FileStatId)],
     is_shard: bool,
 ) -> Result<VerifiedDirManifest, String> {
-    let raw =
-        fs::read_to_string(manifest_path).map_err(|e| format!("매니페스트 읽기 실패: {e}"))?;
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("매니페스트 읽기 실패: {e}"))?;
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() < 2 {
         return Err(format!("매니페스트 행 수 부족 ({}행)", lines.len()));
@@ -791,8 +757,8 @@ fn try_verified_manifest_meta(
     let mut sum_bytes = 0u64;
     let mut entry_shas = HashMap::with_capacity(entry_lines.len());
     for (idx, &line) in entry_lines.iter().enumerate() {
-        let v: Value =
-            serde_json::from_str(line).map_err(|e| format!("{}행 JSON 파싱 실패: {e}", idx + 1))?;
+        let v: Value = serde_json::from_str(line)
+            .map_err(|e| format!("{}행 JSON 파싱 실패: {e}", idx + 1))?;
         let (key_id, expected_fname, sha_str) = if is_shard {
             let sf = v
                 .get("shard_file")
@@ -855,8 +821,8 @@ fn try_verified_manifest_meta(
         entry_shas.insert(expected_fname, sha_bytes);
     }
 
-    let footer: Value =
-        serde_json::from_str(footer_line).map_err(|e| format!("푸터 JSON 파싱 실패: {e}"))?;
+    let footer: Value = serde_json::from_str(footer_line)
+        .map_err(|e| format!("푸터 JSON 파싱 실패: {e}"))?;
     let root = footer
         .get("_merkle_root")
         .and_then(Value::as_str)
@@ -999,14 +965,12 @@ fn hash_dir_with_manifest_or_fallback(
     }
     let hashed: Vec<(String, u64, [u8; 32])> = disk_entries
         .par_iter()
-        .map(
-            |(fname, fp, _, _)| -> Result<(String, u64, [u8; 32]), String> {
-                let mut f = open_input(fp).map_err(|e| format!("{}: {e}", fp.display()))?;
-                let (len, arr) = crate::sha256_reader_streaming(&mut f)
-                    .map_err(|e| format!("{}: {e}", fp.display()))?;
-                Ok((fname.clone(), len, arr))
-            },
-        )
+        .map(|(fname, fp, _, _)| -> Result<(String, u64, [u8; 32]), String> {
+            let mut f = open_input(fp).map_err(|e| format!("{}: {e}", fp.display()))?;
+            let (len, arr) = crate::sha256_reader_streaming(&mut f)
+                .map_err(|e| format!("{}: {e}", fp.display()))?;
+            Ok((fname.clone(), len, arr))
+        })
         .collect::<Result<Vec<_>, String>>()?;
 
     if !stat_trusted_platform && manifest_path.is_file() {
@@ -1056,11 +1020,13 @@ fn build_roots(build_out: &Path) -> Vec<PathBuf> {
                 .map(|e| e.path())
                 .filter(|p| {
                     p.is_dir()
-                        && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                            n.len() > 1
-                                && n.starts_with('p')
-                                && n[1..].chars().all(|c| c.is_ascii_digit())
-                        })
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| {
+                                n.len() > 1
+                                    && n.starts_with('p')
+                                    && n[1..].chars().all(|c| c.is_ascii_digit())
+                            })
                         && (p.join("state.json").is_file()
                             || p.join("laws_manifest.jsonl").is_file())
                 })
@@ -1169,10 +1135,7 @@ fn compute_ingest_fingerprint_with_verified(
     // 2. junyong 후보 (루트별 junyong.jsonl -> resolve/junyong.jsonl, 전 루트 부재 시 store_dir/_junyong.jsonl)
     let mut any_junyong = false;
     for (ridx, root) in roots.iter().enumerate() {
-        for (tag, rel) in [
-            ("direct", "junyong.jsonl"),
-            ("resolve", "resolve/junyong.jsonl"),
-        ] {
+        for (tag, rel) in [("direct", "junyong.jsonl"), ("resolve", "resolve/junyong.jsonl")] {
             let p = root.join(rel);
             if p.is_file() {
                 hash_file_into(&mut h, &format!("junyong:root:{ridx}:{tag}"), &p)?;
@@ -1325,13 +1288,7 @@ pub fn ingest_build_dir_with_case_meta(
     snap_date_override: Option<&str>,
     case_meta_dir: Option<&Path>,
 ) -> Result<StoreManifest, String> {
-    ingest_build_dir_with_options(
-        build_out,
-        store_dir,
-        snap_date_override,
-        None,
-        case_meta_dir,
-    )
+    ingest_build_dir_with_options(build_out, store_dir, snap_date_override, None, case_meta_dir)
 }
 
 /// 종류(`kind_override`, 예: `admrul`·`ordin`)를 지정해 적재한다. 종류가 비어 있는 법령 중
@@ -1343,13 +1300,7 @@ pub fn ingest_build_dir_with_kind(
     snap_date_override: Option<&str>,
     kind_override: Option<&str>,
 ) -> Result<StoreManifest, String> {
-    ingest_build_dir_with_options(
-        build_out,
-        store_dir,
-        snap_date_override,
-        kind_override,
-        None,
-    )
+    ingest_build_dir_with_options(build_out, store_dir, snap_date_override, kind_override, None)
 }
 
 /// 종류 지정(#925)과 판례 메타데이터(#922)를 함께 받는 적재 진입점.
@@ -1361,10 +1312,7 @@ pub fn ingest_build_dir_with_options(
     case_meta_dir: Option<&Path>,
 ) -> Result<StoreManifest, String> {
     if !build_out.is_dir() {
-        return Err(format!(
-            "빌드 출력 디렉터리가 없습니다: {}",
-            build_out.display()
-        ));
+        return Err(format!("빌드 출력 디렉터리가 없습니다: {}", build_out.display()));
     }
     let kind_override = kind_override.map(str::trim).filter(|k| !k.is_empty());
     let roots = build_roots(build_out);
@@ -1413,7 +1361,8 @@ pub fn ingest_build_dir_with_options(
     }
     for cand in &manifest_cands {
         read_jsonl_for_each(cand, |v| {
-            let mut row: LawManifestRow = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            let mut row: LawManifestRow =
+                serde_json::from_value(v).map_err(|e| e.to_string())?;
             if row.kind.trim().is_empty() {
                 if let Some(k) = fill_kind(&row.bare_id).or_else(|| fill_kind(&row.law_id)) {
                     row.kind = k.to_string();
@@ -1507,9 +1456,7 @@ pub fn ingest_build_dir_with_options(
     }
 
     let resolve_id = |raw_id: &str, map: &HashMap<String, String>| -> String {
-        map.get(raw_id)
-            .cloned()
-            .unwrap_or_else(|| raw_id.to_string())
+        map.get(raw_id).cloned().unwrap_or_else(|| raw_id.to_string())
     };
 
     // 2. 인용·준용 간선 및 조문 노드 수집 (SUPERIOR_TO 전 쌍 실체화 금지 준수)
@@ -1587,12 +1534,8 @@ pub fn ingest_build_dir_with_options(
                             art_tuples.insert((dst_id.clone(), djo, dbr));
                         }
                         if src_id != dst_id {
-                            let kind = if junyong_keys.contains(&(
-                                src_id.clone(),
-                                dst_id.clone(),
-                                sjo,
-                                djo,
-                            )) || v.get("subs").is_some()
+                            let kind = if junyong_keys.contains(&(src_id.clone(), dst_id.clone(), sjo, djo))
+                                || v.get("subs").is_some()
                             {
                                 EdgeKind::Junyong
                             } else {
@@ -1723,15 +1666,9 @@ pub fn ingest_build_dir_with_options(
                 let item = (item_no as u16).max(val_i64(v.get("item")).clamp(0, 999) as u16);
                 let sent = val_i64(v.get("sent")).max(0) as u16;
                 let ckey = CanonKey {
-                    kind: law_map
-                        .get(&law_id)
-                        .map(|l| l.kind.clone())
-                        .unwrap_or_default(),
+                    kind: law_map.get(&law_id).map(|l| l.kind.clone()).unwrap_or_default(),
                     law_id: law_id.clone(),
-                    mst: law_map
-                        .get(&law_id)
-                        .map(|l| l.mst.clone())
-                        .unwrap_or_default(),
+                    mst: law_map.get(&law_id).map(|l| l.mst.clone()).unwrap_or_default(),
                     part: 0,
                     jo,
                     jo_br,
@@ -1739,13 +1676,7 @@ pub fn ingest_build_dir_with_options(
                     para,
                     item,
                     mok: 0,
-                    unit: if item > 0 {
-                        2
-                    } else if para > 0 {
-                        1
-                    } else {
-                        0
-                    },
+                    unit: if item > 0 { 2 } else if para > 0 { 1 } else { 0 },
                     sent,
                     clause: val_i64(v.get("idx")).max(0) as u16,
                 };
@@ -1838,16 +1769,13 @@ pub fn ingest_build_dir_with_options(
     let norms_len = fs::metadata(store_dir.join(&norms_fname))
         .map_err(|e| e.to_string())?
         .len();
-    let nidx_prewritten =
-        nidx_builder.write_to_store(store_dir, &gen_prefix, norms_len, &norms_sha256)?;
+    let nidx_prewritten = nidx_builder.write_to_store(store_dir, &gen_prefix, norms_len, &norms_sha256)?;
     let sidx_prewritten = sidx_builder.write_to_store(store_dir, &gen_prefix)?;
 
     // 4. 충돌·결함 스트리밍 기록 (conflicts / quantity_conflicts / definition_conflicts / faults)
     let conflicts_fname = format!("conflicts.{gen_prefix}.jsonl");
-    let conflicts_raw_f =
-        File::create(store_dir.join(&conflicts_fname)).map_err(|e| e.to_string())?;
-    let mut conflicts_hw =
-        HashingWriter::new(BufWriter::with_capacity(256 * 1024, conflicts_raw_f));
+    let conflicts_raw_f = File::create(store_dir.join(&conflicts_fname)).map_err(|e| e.to_string())?;
+    let mut conflicts_hw = HashingWriter::new(BufWriter::with_capacity(256 * 1024, conflicts_raw_f));
     let mut conflicts_count = 0usize;
     for (ckind, fname) in [
         ("conflict", "conflicts.jsonl"),
@@ -1855,88 +1783,82 @@ pub fn ingest_build_dir_with_options(
         ("def_conflict", "definition_conflicts.jsonl"),
         ("fault", "faults.jsonl"),
     ] {
-        for root in &roots {
-            let fp = root.join(fname);
-            if !fp.is_file() {
-                continue;
-            }
-            read_jsonl_for_each(&fp, |v| {
-                // #935: 별표 문서의 자기 대상 인용은 모법령 조문을 가리키는 것이라
-                // 결함이 아니다. 생산자(klaw-check) 수정 전 빌드 산출물에서도 거른다.
-                if ckind == "fault" && is_annex_doc_self_fault(&v) {
-                    return Ok(());
-                }
-                // 검증 불가 오탐 잔여분은 적재하지 않는다 (is_unverifiable_finding).
-                if is_unverifiable_finding(ckind, &v) {
-                    return Ok(());
-                }
-                let grade = val_str(v.get("grade"));
-                let lean_theorem = val_str(v.get("lean"));
-                let sc = if ckind == "fault" {
-                    let lid = resolve_id(&val_str(v.get("law")), &bare_to_law_id);
-                    let dst = resolve_id(&val_str(v.get("dst")), &bare_to_law_id);
-                    let (jo, _) = decode_art_code(val_i64(v.get("art")));
-                    StoredConflict {
-                        conflict_kind: val_str(v.get("kind")),
-                        grade: if grade.is_empty() { "M".into() } else { grade },
-                        law_a: lid,
-                        art_a: if jo > 0 {
-                            format!("제{jo}조")
-                        } else {
-                            String::new()
-                        },
-                        law_b: dst,
-                        art_b: String::new(),
-                        summary: val_str(v.get("msg")),
-                        lean_theorem,
-                    }
-                } else {
-                    let law_a = v
-                        .get("a")
-                        .and_then(|a| a.get("law"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let art_a = v
-                        .get("a")
-                        .and_then(|a| a.get("art"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let law_b = v
-                        .get("b")
-                        .and_then(|b| b.get("law"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let art_b = v
-                        .get("b")
-                        .and_then(|b| b.get("art"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let summary = val_str(v.get("kind").or_else(|| v.get("subj")));
-                    StoredConflict {
-                        conflict_kind: ckind.into(),
-                        grade: if grade.is_empty() { "C".into() } else { grade },
-                        law_a,
-                        art_a,
-                        law_b,
-                        art_b,
-                        summary,
-                        lean_theorem,
-                    }
-                };
-                line_buf.clear();
-                serde_json::to_writer(&mut line_buf, &sc).map_err(|e| e.to_string())?;
-                line_buf.push(b'\n');
-                conflicts_hw
-                    .write_all(&line_buf)
-                    .map_err(|e| e.to_string())?;
-                conflicts_count += 1;
-                Ok(())
-            })?;
+      for root in &roots {
+        let fp = root.join(fname);
+        if !fp.is_file() {
+            continue;
         }
+        read_jsonl_for_each(&fp, |v| {
+            // #935: 별표 문서의 자기 대상 인용은 모법령 조문을 가리키는 것이라
+            // 결함이 아니다. 생산자(klaw-check) 수정 전 빌드 산출물에서도 거른다.
+            if ckind == "fault" && is_annex_doc_self_fault(&v) {
+                return Ok(());
+            }
+            // 검증 불가 오탐 잔여분은 적재하지 않는다 (is_unverifiable_finding).
+            if is_unverifiable_finding(ckind, &v) {
+                return Ok(());
+            }
+            let grade = val_str(v.get("grade"));
+            let lean_theorem = val_str(v.get("lean"));
+            let sc = if ckind == "fault" {
+                let lid = resolve_id(&val_str(v.get("law")), &bare_to_law_id);
+                let dst = resolve_id(&val_str(v.get("dst")), &bare_to_law_id);
+                let (jo, _) = decode_art_code(val_i64(v.get("art")));
+                StoredConflict {
+                    conflict_kind: val_str(v.get("kind")),
+                    grade: if grade.is_empty() { "M".into() } else { grade },
+                    law_a: lid,
+                    art_a: if jo > 0 { format!("제{jo}조") } else { String::new() },
+                    law_b: dst,
+                    art_b: String::new(),
+                    summary: val_str(v.get("msg")),
+                    lean_theorem,
+                }
+            } else {
+                let law_a = v
+                    .get("a")
+                    .and_then(|a| a.get("law"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let art_a = v
+                    .get("a")
+                    .and_then(|a| a.get("art"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let law_b = v
+                    .get("b")
+                    .and_then(|b| b.get("law"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let art_b = v
+                    .get("b")
+                    .and_then(|b| b.get("art"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let summary = val_str(v.get("kind").or_else(|| v.get("subj")));
+                StoredConflict {
+                    conflict_kind: ckind.into(),
+                    grade: if grade.is_empty() { "C".into() } else { grade },
+                    law_a,
+                    art_a,
+                    law_b,
+                    art_b,
+                    summary,
+                    lean_theorem,
+                }
+            };
+            line_buf.clear();
+            serde_json::to_writer(&mut line_buf, &sc).map_err(|e| e.to_string())?;
+            line_buf.push(b'\n');
+            conflicts_hw.write_all(&line_buf).map_err(|e| e.to_string())?;
+            conflicts_count += 1;
+            Ok(())
+        })?;
+      }
     }
     let (mut conf_bw, conflicts_sha256) = conflicts_hw.finish();
     conf_bw.flush().map_err(|e| e.to_string())?;
@@ -2129,9 +2051,7 @@ pub fn ingest_build_dir_with_options(
                 Some(vd) => (vd.entry_shas.get(fname).copied(), vd.from_actual_bytes),
                 None => (None, false),
             };
-            let stat = fs::metadata(&p)
-                .map(|m| file_stat_id(&m))
-                .unwrap_or((0, 0, 0, 0));
+            let stat = fs::metadata(&p).map(|m| file_stat_id(&m)).unwrap_or((0, 0, 0, 0));
             sem_cands.push(SemCandidate {
                 rel_key,
                 path: p,
@@ -2159,150 +2079,151 @@ pub fn ingest_build_dir_with_options(
         first_payloads: Vec<(UnitPairKey, Vec<u8>)>,
     }
 
-    let parse_one_sem_file = |cand: &SemCandidate| -> Result<ParsedSemSlice, String> {
-        let raw_bytes = {
-            use std::io::Read as _;
-            let mut buf = Vec::new();
-            open_input(&cand.path)
-                .and_then(|mut f| f.read_to_end(&mut buf))
+    let parse_one_sem_file =
+        |cand: &SemCandidate| -> Result<ParsedSemSlice, String> {
+            let raw_bytes = {
+                use std::io::Read as _;
+                let mut buf = Vec::new();
+                open_input(&cand.path)
+                    .and_then(|mut f| f.read_to_end(&mut buf))
+                    .map_err(|e| format!("{}: {e}", cand.path.display()))?;
+                buf
+            };
+            // 파싱하는 파일은 본문을 이미 읽었으므로 선언 해시를 믿지 않고 실제 해시를 기록한다.
+            let sem_sha256 = {
+                let d = Sha256::digest(&raw_bytes);
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&d);
+                arr
+            };
+            let content = std::str::from_utf8(&raw_bytes)
                 .map_err(|e| format!("{}: {e}", cand.path.display()))?;
-            buf
-        };
-        // 파싱하는 파일은 본문을 이미 읽었으므로 선언 해시를 믿지 않고 실제 해시를 기록한다.
-        let sem_sha256 = {
-            let d = Sha256::digest(&raw_bytes);
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&d);
-            arr
-        };
-        let content =
-            std::str::from_utf8(&raw_bytes).map_err(|e| format!("{}: {e}", cand.path.display()))?;
 
-        let mut sem_ver = String::from("v1");
-        let mut prov = Vec::new();
-        let mut surfaces = Vec::new();
-        let mut binding_map: BTreeMap<String, String> = BTreeMap::new();
-        let mut raw_arts: BTreeSet<(String, u32, u16)> = BTreeSet::new();
-        let mut seen_keys: HashSet<UnitPairKey> = HashSet::new();
-        let mut first_payloads: Vec<(UnitPairKey, Vec<u8>)> = Vec::new();
+            let mut sem_ver = String::from("v1");
+            let mut prov = Vec::new();
+            let mut surfaces = Vec::new();
+            let mut binding_map: BTreeMap<String, String> = BTreeMap::new();
+            let mut raw_arts: BTreeSet<(String, u32, u16)> = BTreeSet::new();
+            let mut seen_keys: HashSet<UnitPairKey> = HashSet::new();
+            let mut first_payloads: Vec<(UnitPairKey, Vec<u8>)> = Vec::new();
 
-        for ln in content.lines() {
-            let t = ln.trim();
-            if t.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(t) else {
-                continue;
-            };
-            if v.get("_meta").and_then(|b| b.as_bool()) == Some(true) {
-                if let Some(ver) = v.get("version").and_then(|x| x.as_str()) {
-                    sem_ver = ver.to_string();
+            for ln in content.lines() {
+                let t = ln.trim();
+                if t.is_empty() {
+                    continue;
                 }
-                continue;
-            }
-            let unit_s = val_str(v.get("unit"));
-            let is_item = matches!(unit_s.as_str(), "item" | "mok");
-            let mode_bit = if is_item {
-                UnitIrKey::MODE_ITEM
-            } else {
-                UnitIrKey::MODE_TEXT
-            };
-            let text = val_str(v.get("text"));
-            let ukey = UnitIrKey::compute(mode_bit, &text, &sem_ver);
-            let raw_law = val_str(v.get("law"));
-            let law_id = binding_map
-                .entry(raw_law.clone())
-                .or_insert_with(|| resolve_id(&raw_law, &bare_to_law_id))
-                .clone();
-            let (jo, jo_br) = decode_art_code(val_i64(v.get("art")));
-            if jo > 0 && !law_id.is_empty() {
-                raw_arts.insert((raw_law, jo, jo_br));
-            }
-            let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
-            let used_norm = v
-                .get("norm")
-                .and_then(|a| a.as_array())
-                .is_some_and(|a| !a.is_empty());
-            let used_kb = v
-                .get("kb_term")
-                .and_then(|a| a.as_array())
-                .is_some_and(|a| !a.is_empty());
-            let fail_code = if ok {
-                0
-            } else {
-                fail_reason_code(&val_str(v.get("reason")))
-            };
-            let rule_s = val_str(v.get("rule"));
-            let pred_id = if rule_s.is_empty() {
-                0
-            } else {
-                (fnv1a32_nonzero(&rule_s) & 0x0fff) as u16
-            };
-            let mut m_str = val_str(v.get("mod"));
-            if m_str.is_empty() {
-                if let Some(first_ir) = v
-                    .get("ir")
-                    .and_then(|a| a.as_array())
-                    .and_then(|a| a.first())
-                {
-                    m_str = val_str(first_ir.get("mod"));
+                let Ok(v) = serde_json::from_str::<Value>(t) else {
+                    continue;
+                };
+                if v.get("_meta").and_then(|b| b.as_bool()) == Some(true) {
+                    if let Some(ver) = v.get("version").and_then(|x| x.as_str()) {
+                        sem_ver = ver.to_string();
+                    }
+                    continue;
                 }
-            }
-            let tail_tok = {
-                let tl = val_str(v.get("tail"));
-                if !tl.is_empty() {
-                    tl
+                let unit_s = val_str(v.get("unit"));
+                let is_item = matches!(unit_s.as_str(), "item" | "mok");
+                let mode_bit = if is_item {
+                    UnitIrKey::MODE_ITEM
                 } else {
-                    val_str(v.get("at"))
+                    UnitIrKey::MODE_TEXT
+                };
+                let text = val_str(v.get("text"));
+                let ukey = UnitIrKey::compute(mode_bit, &text, &sem_ver);
+                let raw_law = val_str(v.get("law"));
+                let law_id = binding_map
+                    .entry(raw_law.clone())
+                    .or_insert_with(|| resolve_id(&raw_law, &bare_to_law_id))
+                    .clone();
+                let (jo, jo_br) = decode_art_code(val_i64(v.get("art")));
+                if jo > 0 && !law_id.is_empty() {
+                    raw_arts.insert((raw_law, jo, jo_br));
                 }
-            };
-            let tail_id = if ok { 0 } else { fnv1a32_nonzero(&tail_tok) };
-            prov.push(Provenance12::pack(
-                quick_term_mask(&text),
-                ok,
-                is_item,
-                used_norm,
-                used_kb,
-                fail_code,
-                pred_id,
-                mod_code(&m_str),
-                tail_id,
-            ));
-            surfaces.push(PendingSurfaceRow {
-                law_id,
-                mode_bit,
-                digest_hex: ukey.hex(),
-                text,
-            });
-            let pair_key = (ukey.mode_bit, ukey.digest);
-            if seen_keys.insert(pair_key) {
-                first_payloads.push((pair_key, t.as_bytes().to_vec()));
+                let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+                let used_norm = v
+                    .get("norm")
+                    .and_then(|a| a.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                let used_kb = v
+                    .get("kb_term")
+                    .and_then(|a| a.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                let fail_code = if ok {
+                    0
+                } else {
+                    fail_reason_code(&val_str(v.get("reason")))
+                };
+                let rule_s = val_str(v.get("rule"));
+                let pred_id = if rule_s.is_empty() {
+                    0
+                } else {
+                    (fnv1a32_nonzero(&rule_s) & 0x0fff) as u16
+                };
+                let mut m_str = val_str(v.get("mod"));
+                if m_str.is_empty() {
+                    if let Some(first_ir) = v
+                        .get("ir")
+                        .and_then(|a| a.as_array())
+                        .and_then(|a| a.first())
+                    {
+                        m_str = val_str(first_ir.get("mod"));
+                    }
+                }
+                let tail_tok = {
+                    let tl = val_str(v.get("tail"));
+                    if !tl.is_empty() {
+                        tl
+                    } else {
+                        val_str(v.get("at"))
+                    }
+                };
+                let tail_id = if ok { 0 } else { fnv1a32_nonzero(&tail_tok) };
+                prov.push(Provenance12::pack(
+                    quick_term_mask(&text),
+                    ok,
+                    is_item,
+                    used_norm,
+                    used_kb,
+                    fail_code,
+                    pred_id,
+                    mod_code(&m_str),
+                    tail_id,
+                ));
+                surfaces.push(PendingSurfaceRow {
+                    law_id,
+                    mode_bit,
+                    digest_hex: ukey.hex(),
+                    text,
+                });
+                let pair_key = (ukey.mode_bit, ukey.digest);
+                if seen_keys.insert(pair_key) {
+                    first_payloads.push((pair_key, t.as_bytes().to_vec()));
+                }
             }
-        }
 
-        let law_bindings: Vec<(String, String)> = binding_map.into_iter().collect();
-        let raw_to_bidx: HashMap<&str, u16> = law_bindings
-            .iter()
-            .enumerate()
-            .map(|(i, (r, _))| (r.as_str(), i as u16))
-            .collect();
-        let mut slice_arts: Vec<(u16, u32, u16)> = Vec::with_capacity(raw_arts.len());
-        for (rl, jo, jo_br) in raw_arts {
-            if let Some(&bidx) = raw_to_bidx.get(rl.as_str()) {
-                slice_arts.push((bidx, jo, jo_br));
+            let law_bindings: Vec<(String, String)> = binding_map.into_iter().collect();
+            let raw_to_bidx: HashMap<&str, u16> = law_bindings
+                .iter()
+                .enumerate()
+                .map(|(i, (r, _))| (r.as_str(), i as u16))
+                .collect();
+            let mut slice_arts: Vec<(u16, u32, u16)> = Vec::with_capacity(raw_arts.len());
+            for (rl, jo, jo_br) in raw_arts {
+                if let Some(&bidx) = raw_to_bidx.get(rl.as_str()) {
+                    slice_arts.push((bidx, jo, jo_br));
+                }
             }
-        }
-        slice_arts.sort_unstable();
+            slice_arts.sort_unstable();
 
-        Ok(ParsedSemSlice {
-            sem_sha256,
-            prov,
-            surfaces,
-            law_bindings,
-            art_tuples: slice_arts,
-            first_payloads,
-        })
-    };
+            Ok(ParsedSemSlice {
+                sem_sha256,
+                prov,
+                surfaces,
+                law_bindings,
+                art_tuples: slice_arts,
+                first_payloads,
+            })
+        };
 
     enum SlicePlan {
         Inherited(LawSliceEntry),
@@ -2334,8 +2255,7 @@ pub fn ingest_build_dir_with_options(
         }
         let inherited = match (&prev_baseline, cand.verified_sha) {
             (Some(base), Some(cur_sha)) => base.slices.get(&cand.rel_key).and_then(|prev_ent| {
-                let end_u =
-                    (prev_ent.unit_start as usize).checked_add(prev_ent.unit_count as usize)?;
+                let end_u = (prev_ent.unit_start as usize).checked_add(prev_ent.unit_count as usize)?;
                 let end_s = prev_ent.surf_offset.checked_add(prev_ent.surf_len)?;
                 let bindings_match = prev_ent
                     .law_bindings
@@ -2440,14 +2360,13 @@ pub fn ingest_build_dir_with_options(
     let mut new_slice_entries: Vec<LawSliceEntry> = Vec::with_capacity(sem_cands.len());
 
     let surfaces_fname = format!("unit_surfaces.{gen_prefix}.jsonl");
-    let surfaces_raw_f =
-        File::create(store_dir.join(&surfaces_fname)).map_err(|e| e.to_string())?;
+    let surfaces_raw_f = File::create(store_dir.join(&surfaces_fname)).map_err(|e| e.to_string())?;
     let mut surfaces_hw = HashingWriter::new(BufWriter::with_capacity(1 << 20, surfaces_raw_f));
 
     for (idx, slot) in resolved_slices.into_iter().enumerate() {
         let rel_key = sem_cands[idx].rel_key.clone();
-        let unit_start =
-            u32::try_from(prov_list.len()).map_err(|_| String::from("총 유닛 개수 > u32::MAX"))?;
+        let unit_start = u32::try_from(prov_list.len())
+            .map_err(|_| String::from("총 유닛 개수 > u32::MAX"))?;
         let surf_offset = surfaces_hw.bytes_written();
 
         match slot.unwrap() {
@@ -2626,9 +2545,11 @@ pub fn ingest_build_dir_with_options(
         }
     }
 
-    let mut abrv_cands: Vec<PathBuf> = roots.iter().map(|r| r.join("ls_abrv.jsonl")).collect();
+    let mut abrv_cands: Vec<PathBuf> =
+        roots.iter().map(|r| r.join("ls_abrv.jsonl")).collect();
     abrv_cands.push(store_dir.join("_ls_abrv.jsonl"));
-    let abrv_set = collect_abbreviations_from_sources(&abrv_cands, &bare_to_law_id, &law_map)?;
+    let abrv_set =
+        collect_abbreviations_from_sources(&abrv_cands, &bare_to_law_id, &law_map)?;
     let cases_vec: Vec<StoredCaseMeta> = match case_meta_dir {
         Some(dir) => collect_case_meta(dir)?,
         None => Vec::new(),
@@ -2703,7 +2624,9 @@ pub fn ingest_build_dir_with_options(
             }),
             unit_surfaces_prewritten: Some((surfaces_fname, surfaces_sha256)),
             abbreviations_bytes: abrv_bytes_opt.as_deref(),
-            cases_bytes: cases_bytes_opt.as_deref().map(|b| (cases_vec.len(), b)),
+            cases_bytes: cases_bytes_opt
+                .as_deref()
+                .map(|b| (cases_vec.len(), b)),
             law_slices_prewritten: Some(law_slices_prewritten),
             ingest_src_hash: Some(INGEST_SRC_HASH.to_string()),
             ingest_fingerprint: Some(ingest_fp),
@@ -2741,10 +2664,7 @@ fn compute_merge_fingerprint(
     } else if abrv.symlink_metadata().is_ok() {
         // 디렉터리·깨진 심볼릭 링크 등을 부재와 같게 취급하면 잘못 놓인 입력이
         // 오류 없이 건너뛰기로 통과하므로 드러낸다.
-        return Err(format!(
-            "_ls_abrv.jsonl이 파일이 아닙니다: {}",
-            abrv.display()
-        ));
+        return Err(format!("_ls_abrv.jsonl이 파일이 아닙니다: {}", abrv.display()));
     } else {
         h.update(b"ls_abrv\0absent\0");
     }
@@ -3017,9 +2937,7 @@ pub fn merge_sub_stores(
                     continue;
                 }
                 if seen_conflicts.insert(t.to_string()) {
-                    conflicts_hw
-                        .write_all(t.as_bytes())
-                        .map_err(|e| e.to_string())?;
+                    conflicts_hw.write_all(t.as_bytes()).map_err(|e| e.to_string())?;
                     conflicts_hw.write_all(b"\n").map_err(|e| e.to_string())?;
                     conflicts_count += 1;
                 }
@@ -3044,9 +2962,7 @@ pub fn merge_sub_stores(
                 line_buf.clear();
                 serde_json::to_writer(&mut line_buf, &sf).map_err(|e| e.to_string())?;
                 line_buf.push(b'\n');
-                surfaces_hw
-                    .write_all(&line_buf)
-                    .map_err(|e| e.to_string())?;
+                surfaces_hw.write_all(&line_buf).map_err(|e| e.to_string())?;
             }
             if surf_cnt != sub_prov.len() {
                 return Err(format!(
@@ -3072,8 +2988,7 @@ pub fn merge_sub_stores(
     let norms_len = fs::metadata(out_store.join(&norms_fname))
         .map_err(|e| e.to_string())?
         .len();
-    let nidx_prewritten =
-        nidx_builder.write_to_store(out_store, &gen_prefix, norms_len, &norms_sha256)?;
+    let nidx_prewritten = nidx_builder.write_to_store(out_store, &gen_prefix, norms_len, &norms_sha256)?;
     let sidx_prewritten = sidx_builder.write_to_store(out_store, &gen_prefix)?;
 
     let (mut cbw, conflicts_sha256) = conflicts_hw.finish();
@@ -3412,8 +3327,7 @@ mod tests {
         // 이전 세대 파일은 남아 있고 CURRENT 를 되돌리면 그대로 검증된다.
         assert!(store_dir.join("manifest.v1.json").is_file());
         assert!(store_dir.join(m2.cases_file.as_ref().unwrap()).is_file());
-        let v3_manifest_before =
-            fs::read(store_dir.join(format!("manifest.v{}.json", m3.version))).unwrap();
+        let v3_manifest_before = fs::read(store_dir.join(format!("manifest.v{}.json", m3.version))).unwrap();
         let v3_cases_before = fs::read(store_dir.join(m3.cases_file.as_ref().unwrap())).unwrap();
         fs::write(
             store_dir.join("CURRENT"),
@@ -3439,8 +3353,7 @@ mod tests {
             },
         ];
         let three_bytes = case_meta_bytes(&three).unwrap();
-        let m4 = crate::manifest::attach_cases_generation(&store_dir, &three_bytes, three.len())
-            .unwrap();
+        let m4 = crate::manifest::attach_cases_generation(&store_dir, &three_bytes, three.len()).unwrap();
         assert_eq!(m4.version, m3.version + 1);
         assert_eq!(
             fs::read(store_dir.join(format!("manifest.v{}.json", m3.version))).unwrap(),
@@ -3464,8 +3377,7 @@ mod tests {
         let corrupted = store_dir.join(m4.cases_file.as_ref().unwrap());
         fs::write(&corrupted, b"corrupted\n").unwrap();
         let repaired =
-            crate::manifest::attach_cases_generation(&store_dir, &three_bytes, three.len())
-                .unwrap();
+            crate::manifest::attach_cases_generation(&store_dir, &three_bytes, three.len()).unwrap();
         assert!(repaired.version > m4.version);
         let (mvr, _) = crate::manifest::verify_store(&store_dir).unwrap();
         assert_eq!(mvr.version, repaired.version);
@@ -3497,13 +3409,11 @@ mod tests {
         let cases = collect_case_meta(&empty_dir).unwrap();
         assert!(cases.is_empty());
         let bytes = case_meta_bytes(&cases).unwrap();
-        let err =
-            crate::manifest::attach_cases_generation(&store_dir, &bytes, cases.len()).unwrap_err();
+        let err = crate::manifest::attach_cases_generation(&store_dir, &bytes, cases.len())
+            .unwrap_err();
         assert!(err.contains("0건"), "{err}");
         assert_eq!(
-            fs::read_to_string(store_dir.join("CURRENT"))
-                .unwrap()
-                .trim(),
+            fs::read_to_string(store_dir.join("CURRENT")).unwrap().trim(),
             "manifest.v1.json"
         );
         let (mv, _) = crate::manifest::verify_store(&store_dir).unwrap();
@@ -3542,7 +3452,8 @@ mod tests {
         let cases = collect_case_meta(&prec).unwrap();
         assert_eq!(cases.len(), 1);
         let bytes = case_meta_bytes(&cases).unwrap();
-        let m2 = crate::manifest::attach_cases_generation(&store_dir, &bytes, cases.len()).unwrap();
+        let m2 =
+            crate::manifest::attach_cases_generation(&store_dir, &bytes, cases.len()).unwrap();
         // 붙인 세대의 검증 지문이 빠른 검증에서 그대로 통과해야 한다.
         let (mf, _store, rep) = crate::manifest::open_store_backing_with_verify(
             &store_dir,
@@ -3579,11 +3490,7 @@ mod tests {
             "<PrecService><판례정보일련번호>207120</판례정보일련번호><사건명><![CDATA[도로교통법위반]]></사건명><사건번호>2019도1503</사건번호><선고일자>20190411</선고일자><법원명>대법원</법원명><사건종류명>형사</사건종류명><판결유형>판결</판결유형><판시사항><![CDATA[주·정차된 차만 손괴한 경우<br/>제외된다]]></판시사항><참조조문><![CDATA[도로교통법 제148조]]></참조조문><참조판례><![CDATA[]]></참조판례></PrecService>",
         )
         .unwrap();
-        fs::write(
-            body.join("1.xml"),
-            "<LawService><법령명>시험법</법령명></LawService>",
-        )
-        .unwrap();
+        fs::write(body.join("1.xml"), "<LawService><법령명>시험법</법령명></LawService>").unwrap();
         let cases = collect_case_meta(&root.join("prec")).unwrap();
         assert_eq!(cases.len(), 1);
         assert_eq!(cases[0].law_id, "PREC207120");
@@ -3627,10 +3534,7 @@ mod tests {
             "같은 law_id는 파일 정렬 순서로 먼저 읽은 것을 유지한다"
         );
         let again = collect_case_meta_with_jobs(&dir, 1).unwrap();
-        assert_eq!(
-            first, again,
-            "청크 병렬 수집 결과는 순차 수집과 동일하고 결정적이어야 한다"
-        );
+        assert_eq!(first, again, "청크 병렬 수집 결과는 순차 수집과 동일하고 결정적이어야 한다");
         assert_eq!(parse_ingest_jobs(None).unwrap(), 8);
         assert_eq!(parse_ingest_jobs(Some("16")).unwrap(), 16);
         assert!(parse_ingest_jobs(Some("abc")).is_err());
@@ -3653,7 +3557,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn write_shard_fixture(root: &Path) {
+        fn write_shard_fixture(root: &Path) {
         // 자치법규 샤드 빌드 축소판: 샤드마다 자기 법령 1건 + 문맥 법령(000001) 공통.
         for (shard, own, name) in [
             ("p00", "2000001", "가시 안전 조례"),
@@ -3699,9 +3603,13 @@ mod tests {
         let store_dir = root.join("store-ordin");
         write_shard_fixture(&build_out);
 
-        let m =
-            ingest_build_dir_with_kind(&build_out, &store_dir, Some("2026-12-14"), Some("ordin"))
-                .unwrap();
+        let m = ingest_build_dir_with_kind(
+            &build_out,
+            &store_dir,
+            Some("2026-12-14"),
+            Some("ordin"),
+        )
+        .unwrap();
         // 문맥 법령 1건 + 샤드 자기 법령 2건. 샤드마다 반복되는 문맥은 한 번만 센다.
         assert_eq!(m.laws_count, 3);
         assert_eq!(m.norms_count, 2);
@@ -3721,9 +3629,13 @@ mod tests {
         assert_eq!(kind_of("000001"), "");
 
         // 같은 입력 재실행은 세대 증가 없이 fast-path로 돌아온다.
-        let m2 =
-            ingest_build_dir_with_kind(&build_out, &store_dir, Some("2026-12-14"), Some("ordin"))
-                .unwrap();
+        let m2 = ingest_build_dir_with_kind(
+            &build_out,
+            &store_dir,
+            Some("2026-12-14"),
+            Some("ordin"),
+        )
+        .unwrap();
         assert_eq!(m2.version, m.version);
 
         let _ = fs::remove_dir_all(&root);
@@ -3737,13 +3649,14 @@ mod tests {
         fs::create_dir_all(&build_out).unwrap();
         fs::write(build_out.join("summary.json"), "{\"laws\":0}").unwrap();
         let store_dir = root.join("store");
-        let err =
-            ingest_build_dir_with_kind(&build_out, &store_dir, Some("2026-12-14"), Some("ordin"))
-                .unwrap_err();
-        assert!(
-            err.contains("0건"),
-            "오류 메시지가 0건을 드러내야 한다: {err}"
-        );
+        let err = ingest_build_dir_with_kind(
+            &build_out,
+            &store_dir,
+            Some("2026-12-14"),
+            Some("ordin"),
+        )
+        .unwrap_err();
+        assert!(err.contains("0건"), "오류 메시지가 0건을 드러내야 한다: {err}");
         assert!(!store_dir.join("CURRENT").exists());
         let _ = fs::remove_dir_all(&root);
     }
@@ -3789,8 +3702,12 @@ mod tests {
             .unwrap();
 
         let merged_store = root.join("store");
-        let merged =
-            merge_sub_stores(&[law_store, adm_store], &merged_store, Some("2026-12-14")).unwrap();
+        let merged = merge_sub_stores(
+            &[law_store, adm_store],
+            &merged_store,
+            Some("2026-12-14"),
+        )
+        .unwrap();
         assert_eq!(merged.laws_count, 2);
         // 종류만 다르게 칠해진 같은 규범은 내용 기준으로 한 번만 남는다.
         assert_eq!(merged.norms_count, 1);
@@ -3933,11 +3850,9 @@ mod tests {
 
     #[test]
     fn annex_doc_self_fault_is_filtered() {
-        let v: Value =
-            serde_json::json!({"law":"BYL1","dst":"BYL1","law_name":"시험법 시행령 별표·서식"});
+        let v: Value = serde_json::json!({"law":"BYL1","dst":"BYL1","law_name":"시험법 시행령 별표·서식"});
         assert!(is_annex_doc_self_fault(&v));
-        let v: Value =
-            serde_json::json!({"law":"BYL1","dst":"001","law_name":"시험법 시행령 별표·서식"});
+        let v: Value = serde_json::json!({"law":"BYL1","dst":"001","law_name":"시험법 시행령 별표·서식"});
         assert!(!is_annex_doc_self_fault(&v));
         let v: Value = serde_json::json!({"law":"001","dst":"001","law_name":"시험법"});
         assert!(!is_annex_doc_self_fault(&v));
@@ -3976,8 +3891,7 @@ mod tests {
         assert!(is_unverifiable_finding("fault", &v));
         // 시행일이 다르면 남긴다.
         let mut other = v.clone();
-        other["msg"] =
-            Value::from("최근 부칙(20260804)이 가리키는 제19조의 개정규정이 본문에 없다");
+        other["msg"] = Value::from("최근 부칙(20260804)이 가리키는 제19조의 개정규정이 본문에 없다");
         assert!(!is_unverifiable_finding("fault", &other));
         // 한정 문구가 없으면 남긴다.
         let mut other = v.clone();
@@ -3993,28 +3907,13 @@ mod tests {
             })
         };
         // 항 1개인 조의 제1항 인용, 인용 항이 항 개수 이하인 경우.
-        assert!(is_unverifiable_finding(
-            "fault",
-            &mk("제32조에는 제1항이 없다 (항 1개)", 1)
-        ));
-        assert!(is_unverifiable_finding(
-            "fault",
-            &mk("제5조의2에는 제2항이 없다 (항 3개)", 2)
-        ));
+        assert!(is_unverifiable_finding("fault", &mk("제32조에는 제1항이 없다 (항 1개)", 1)));
+        assert!(is_unverifiable_finding("fault", &mk("제5조의2에는 제2항이 없다 (항 3개)", 2)));
         // 항 개수를 넘는 인용은 진짜 결함이라 남긴다.
-        assert!(!is_unverifiable_finding(
-            "fault",
-            &mk("제336조에는 제3항이 없다 (항 2개)", 3)
-        ));
-        assert!(!is_unverifiable_finding(
-            "fault",
-            &mk("제32조에는 제2항이 없다 (항 0개)", 2)
-        ));
+        assert!(!is_unverifiable_finding("fault", &mk("제336조에는 제3항이 없다 (항 2개)", 3)));
+        assert!(!is_unverifiable_finding("fault", &mk("제32조에는 제2항이 없다 (항 0개)", 2)));
         // 요약과 원본 인용 항이 어긋나면 불확실하므로 남긴다.
-        assert!(!is_unverifiable_finding(
-            "fault",
-            &mk("제32조에는 제1항이 없다 (항 1개)", 3)
-        ));
+        assert!(!is_unverifiable_finding("fault", &mk("제32조에는 제1항이 없다 (항 1개)", 3)));
         // 다른 종류는 건드리지 않는다.
         let v: Value = serde_json::json!({"kind": "danglingArticle", "msg": "제1조는 없다"});
         assert!(!is_unverifiable_finding("fault", &v));
@@ -4087,37 +3986,24 @@ mod tests {
         fs::write(&law_file, "{\"_meta\":true}\n{\"kind\":\"OBL\"}\n").unwrap();
         fs::write(root_a.join("typing.jsonl"), "{\"t\":\"AAA\"}\n").unwrap();
 
-        let fp_fb_1 =
-            compute_ingest_fingerprint_roots(&[root_a.clone()], "2026-12-19", None).unwrap();
+        let fp_fb_1 = compute_ingest_fingerprint_roots(&[root_a.clone()], "2026-12-19", None).unwrap();
         fs::write(&law_file, "{\"_meta\":true}\n{\"kind\":\"PRO\"}\n").unwrap();
-        let fp_fb_2 =
-            compute_ingest_fingerprint_roots(&[root_a.clone()], "2026-12-19", None).unwrap();
-        assert_ne!(
-            fp_fb_1, fp_fb_2,
-            "다중 루트 폴백에서 동일 바이트 길이 내용 변경을 놓치면 안 된다"
-        );
+        let fp_fb_2 = compute_ingest_fingerprint_roots(&[root_a.clone()], "2026-12-19", None).unwrap();
+        assert_ne!(fp_fb_1, fp_fb_2, "다중 루트 폴백에서 동일 바이트 길이 내용 변경을 놓치면 안 된다");
 
         // 루트 직속 typing.jsonl 동일 바이트 길이 수정도 내용 해시로 탐지되어야 함
         fs::write(root_a.join("typing.jsonl"), "{\"t\":\"BBB\"}\n").unwrap();
-        let fp_fb_3 =
-            compute_ingest_fingerprint_roots(&[root_a.clone()], "2026-12-19", None).unwrap();
-        assert_ne!(
-            fp_fb_2, fp_fb_3,
-            "다중 루트 직속 typing.jsonl 동일 길이 변경도 탐지되어야 한다"
-        );
+        let fp_fb_3 = compute_ingest_fingerprint_roots(&[root_a.clone()], "2026-12-19", None).unwrap();
+        assert_ne!(fp_fb_2, fp_fb_3, "다중 루트 직속 typing.jsonl 동일 길이 변경도 탐지되어야 한다");
 
         let edit_len = fs::metadata(&law_file).unwrap().len();
         write_valid_sem_manifest_for_test(&sem, &[("000100", &"1".repeat(64), 1, edit_len)]);
         SEM_FILE_OPENS.with(|c| c.set(0));
-        let fp_m_1 =
-            compute_ingest_fingerprint_roots(&[root_a.clone()], "2026-12-19", None).unwrap();
+        let fp_m_1 = compute_ingest_fingerprint_roots(&[root_a.clone()], "2026-12-19", None).unwrap();
         assert_eq!(SEM_FILE_OPENS.with(|c| c.get()), 0);
         write_valid_sem_manifest_for_test(&sem, &[("000100", &"2".repeat(64), 1, edit_len)]);
         let fp_m_2 = compute_ingest_fingerprint_roots(&[root_a], "2026-12-19", None).unwrap();
-        assert_ne!(
-            fp_m_1, fp_m_2,
-            "매니페스트 머클 루트 변경 시 지문이 바뀌어야 한다"
-        );
+        assert_ne!(fp_m_1, fp_m_2, "매니페스트 머클 루트 변경 시 지문이 바뀌어야 한다");
 
         let _ = fs::remove_dir_all(&d);
     }
@@ -4153,21 +4039,10 @@ mod tests {
         );
         SEM_FILE_OPENS.with(|c| c.set(0));
         let fp_before = compute_ingest_fingerprint(&d, &d, "2026-12-19", None).unwrap();
-        assert_eq!(
-            SEM_FILE_OPENS.with(|c| c.get()),
-            0,
-            "valid 1-file manifest must fast-path"
-        );
-        fs::write(
-            sem.join("000200.jsonl"),
-            "{\"_meta\":true}\n{\"txt\":\"new_law\"}\n",
-        )
-        .unwrap();
+        assert_eq!(SEM_FILE_OPENS.with(|c| c.get()), 0, "valid 1-file manifest must fast-path");
+        fs::write(sem.join("000200.jsonl"), "{\"_meta\":true}\n{\"txt\":\"new_law\"}\n").unwrap();
         let fp_after = compute_ingest_fingerprint(&d, &d, "2026-12-19", None).unwrap();
-        assert!(
-            SEM_FILE_OPENS.with(|c| c.get()) >= 2,
-            "stale manifest must fall back to hashing all sem files"
-        );
+        assert!(SEM_FILE_OPENS.with(|c| c.get()) >= 2, "stale manifest must fall back to hashing all sem files");
         let _ = fs::remove_dir_all(&d);
         assert_ne!(
             fp_before, fp_after,
@@ -4238,71 +4113,26 @@ mod tests {
         assert_eq!(a.laws_count, b.laws_count, "{label}: laws_count");
         assert_eq!(a.arts_count, b.arts_count, "{label}: arts_count");
         assert_eq!(a.edges_count, b.edges_count, "{label}: edges_count");
-        assert_eq!(
-            a.ext_sentinels_count, b.ext_sentinels_count,
-            "{label}: ext_sentinels_count"
-        );
-        assert_eq!(
-            a.total_units_count, b.total_units_count,
-            "{label}: total_units_count"
-        );
-        assert_eq!(
-            a.unique_units_count, b.unique_units_count,
-            "{label}: unique_units_count"
-        );
+        assert_eq!(a.ext_sentinels_count, b.ext_sentinels_count, "{label}: ext_sentinels_count");
+        assert_eq!(a.total_units_count, b.total_units_count, "{label}: total_units_count");
+        assert_eq!(a.unique_units_count, b.unique_units_count, "{label}: unique_units_count");
         assert_eq!(a.norms_count, b.norms_count, "{label}: norms_count");
-        assert_eq!(
-            a.conflicts_count, b.conflicts_count,
-            "{label}: conflicts_count"
-        );
+        assert_eq!(a.conflicts_count, b.conflicts_count, "{label}: conflicts_count");
         assert_eq!(a.cases_count, b.cases_count, "{label}: cases_count");
         assert_eq!(a.graph_sha256, b.graph_sha256, "{label}: graph_sha256");
-        assert_eq!(
-            a.laws_manifest_sha256, b.laws_manifest_sha256,
-            "{label}: laws_manifest_sha256"
-        );
-        assert_eq!(
-            a.provenance_sha256, b.provenance_sha256,
-            "{label}: provenance_sha256"
-        );
-        assert_eq!(
-            a.units_pack_sha256, b.units_pack_sha256,
-            "{label}: units_pack_sha256"
-        );
-        assert_eq!(
-            a.units_idx_sha256, b.units_idx_sha256,
-            "{label}: units_idx_sha256"
-        );
-        assert_eq!(
-            a.unit_surfaces_sha256, b.unit_surfaces_sha256,
-            "{label}: unit_surfaces_sha256"
-        );
+        assert_eq!(a.laws_manifest_sha256, b.laws_manifest_sha256, "{label}: laws_manifest_sha256");
+        assert_eq!(a.provenance_sha256, b.provenance_sha256, "{label}: provenance_sha256");
+        assert_eq!(a.units_pack_sha256, b.units_pack_sha256, "{label}: units_pack_sha256");
+        assert_eq!(a.units_idx_sha256, b.units_idx_sha256, "{label}: units_idx_sha256");
+        assert_eq!(a.unit_surfaces_sha256, b.unit_surfaces_sha256, "{label}: unit_surfaces_sha256");
         assert_eq!(a.norms_sha256, b.norms_sha256, "{label}: norms_sha256");
-        assert_eq!(
-            a.norms_idx_sha256, b.norms_idx_sha256,
-            "{label}: norms_idx_sha256"
-        );
-        assert_eq!(
-            a.norms_search_idx_sha256, b.norms_search_idx_sha256,
-            "{label}: norms_search_idx_sha256"
-        );
-        assert_eq!(
-            a.conflicts_sha256, b.conflicts_sha256,
-            "{label}: conflicts_sha256"
-        );
-        assert_eq!(
-            a.abbreviations_sha256, b.abbreviations_sha256,
-            "{label}: abbreviations_sha256"
-        );
+        assert_eq!(a.norms_idx_sha256, b.norms_idx_sha256, "{label}: norms_idx_sha256");
+        assert_eq!(a.norms_search_idx_sha256, b.norms_search_idx_sha256, "{label}: norms_search_idx_sha256");
+        assert_eq!(a.conflicts_sha256, b.conflicts_sha256, "{label}: conflicts_sha256");
+        assert_eq!(a.abbreviations_sha256, b.abbreviations_sha256, "{label}: abbreviations_sha256");
         assert_eq!(a.cases_sha256, b.cases_sha256, "{label}: cases_sha256");
-        assert_eq!(
-            a.law_slices_sha256, b.law_slices_sha256,
-            "{label}: law_slices_sha256"
-        );
-        assert_eq!(
-            a.ingest_fingerprint, b.ingest_fingerprint,
-            "{label}: ingest_fingerprint"
-        );
+        assert_eq!(a.law_slices_sha256, b.law_slices_sha256, "{label}: law_slices_sha256");
+        assert_eq!(a.ingest_fingerprint, b.ingest_fingerprint, "{label}: ingest_fingerprint");
     }
 
     #[test]
@@ -4336,15 +4166,8 @@ mod tests {
         fs::write(bout.join("sem/001.jsonl"), s1_longer).unwrap();
         SEM_FILE_OPENS.with(|c| c.set(0));
         let fp_stale_len = compute_ingest_fingerprint(&bout, &sdir, "2026-12-20", None).unwrap();
-        assert_eq!(
-            SEM_FILE_OPENS.with(|c| c.get()),
-            1,
-            "byte_len mismatch must trigger fallback read"
-        );
-        assert_ne!(
-            fp_valid, fp_stale_len,
-            "byte_len mismatch under stale manifest must change fingerprint"
-        );
+        assert_eq!(SEM_FILE_OPENS.with(|c| c.get()), 1, "byte_len mismatch must trigger fallback read");
+        assert_ne!(fp_valid, fp_stale_len, "byte_len mismatch under stale manifest must change fingerprint");
 
         // shards 매니페스트도 byte_len 불일치 시 폴백해 지문이 바뀌어야 한다.
         sync_sem_manifest_from_disk(&bout.join("sem"));
@@ -4352,20 +4175,12 @@ mod tests {
         let sh1_longer = "{\"law\":\"001\",\"law_name\":\"가법\",\"art\":1000,\"para\":1,\"item\":0,\"sent\":1,\"idx\":0,\"mod\":\"OBL\",\"subj\":\"갑\",\"act\":\"신고\",\"text\":\"더길어진샤드본문\"}\n";
         fs::write(bout.join("shards/norm-00.jsonl"), sh1_longer).unwrap();
         let fp_stale_shard = compute_ingest_fingerprint(&bout, &sdir, "2026-12-20", None).unwrap();
-        assert_ne!(
-            fp_synced, fp_stale_shard,
-            "shards byte_len mismatch must change fingerprint"
-        );
+        assert_ne!(fp_synced, fp_stale_shard, "shards byte_len mismatch must change fingerprint");
 
         // 2. 다중 루트·단일 루트 모두 resolve/junyong.jsonl, resolve/refs.jsonl, store 폴백, 양쪽 ls_abrv 변경을 탐지해야 한다.
         write_valid_shards_manifest_for_test(
             &bout.join("shards"),
-            &[(
-                "norm-00.jsonl",
-                &sha256_str_hex(sh1_longer),
-                1,
-                sh1_longer.len() as u64,
-            )],
+            &[("norm-00.jsonl", &sha256_str_hex(sh1_longer), 1, sh1_longer.len() as u64)],
         );
         let fp_r0 = compute_ingest_fingerprint_with_verified(
             std::slice::from_ref(&bout),
@@ -4376,11 +4191,7 @@ mod tests {
         )
         .unwrap()
         .0;
-        fs::write(
-            bout.join("resolve/junyong.jsonl"),
-            "{\"src\":\"001\",\"dst\":\"002\",\"src_art\":1000,\"dst_art\":1000}\n",
-        )
-        .unwrap();
+        fs::write(bout.join("resolve/junyong.jsonl"), "{\"src\":\"001\",\"dst\":\"002\",\"src_art\":1000,\"dst_art\":1000}\n").unwrap();
         let fp_r1 = compute_ingest_fingerprint_with_verified(
             std::slice::from_ref(&bout),
             Some(&sdir),
@@ -4390,16 +4201,9 @@ mod tests {
         )
         .unwrap()
         .0;
-        assert_ne!(
-            fp_r0, fp_r1,
-            "resolve/junyong.jsonl addition must update multi/kind fingerprint"
-        );
+        assert_ne!(fp_r0, fp_r1, "resolve/junyong.jsonl addition must update multi/kind fingerprint");
 
-        fs::write(
-            bout.join("resolve/refs.jsonl"),
-            "{\"src\":\"001\",\"dst\":\"002\",\"src_art\":1000,\"dst_art\":1000}\n",
-        )
-        .unwrap();
+        fs::write(bout.join("resolve/refs.jsonl"), "{\"src\":\"001\",\"dst\":\"002\",\"src_art\":1000,\"dst_art\":1000}\n").unwrap();
         let fp_r2 = compute_ingest_fingerprint_with_verified(
             std::slice::from_ref(&bout),
             Some(&sdir),
@@ -4409,27 +4213,12 @@ mod tests {
         )
         .unwrap()
         .0;
-        assert_ne!(
-            fp_r1, fp_r2,
-            "resolve/refs.jsonl addition must update multi/kind fingerprint"
-        );
+        assert_ne!(fp_r1, fp_r2, "resolve/refs.jsonl addition must update multi/kind fingerprint");
 
-        fs::write(
-            bout.join("ls_abrv.jsonl"),
-            "{\"law_id\":\"001\",\"abrv\":\"가\",\"name\":\"가법\"}\n",
-        )
-        .unwrap();
-        fs::write(
-            sdir.join("_ls_abrv.jsonl"),
-            "{\"law_id\":\"002\",\"abrv\":\"나\",\"name\":\"나법\"}\n",
-        )
-        .unwrap();
+        fs::write(bout.join("ls_abrv.jsonl"), "{\"law_id\":\"001\",\"abrv\":\"가\",\"name\":\"가법\"}\n").unwrap();
+        fs::write(sdir.join("_ls_abrv.jsonl"), "{\"law_id\":\"002\",\"abrv\":\"나\",\"name\":\"나법\"}\n").unwrap();
         let fp_ab1 = compute_ingest_fingerprint(&bout, &sdir, "2026-12-20", None).unwrap();
-        fs::write(
-            sdir.join("_ls_abrv.jsonl"),
-            "{\"law_id\":\"002\",\"abrv\":\"다\",\"name\":\"나법\"}\n",
-        )
-        .unwrap();
+        fs::write(sdir.join("_ls_abrv.jsonl"), "{\"law_id\":\"002\",\"abrv\":\"다\",\"name\":\"나법\"}\n").unwrap();
         let fp_ab2 = compute_ingest_fingerprint(&bout, &sdir, "2026-12-20", None).unwrap();
         assert_ne!(fp_ab1, fp_ab2, "store _ls_abrv.jsonl edit must update fingerprint even when build_out/ls_abrv.jsonl exists");
 
@@ -4437,16 +4226,10 @@ mod tests {
         {
             use std::ffi::OsString;
             use std::os::unix::ffi::OsStringExt;
-            let stray_name = OsString::from_vec(vec![
-                b's', b't', b'r', b'a', b'y', 0xff, b'.', b't', b'm', b'p',
-            ]);
+            let stray_name = OsString::from_vec(vec![b's', b't', b'r', b'a', b'y', 0xff, b'.', b't', b'm', b'p']);
             fs::write(bout.join("sem").join(stray_name), b"ignore").unwrap();
-            let fp_after_stray =
-                compute_ingest_fingerprint(&bout, &sdir, "2026-12-20", None).unwrap();
-            assert_eq!(
-                fp_ab2, fp_after_stray,
-                "non-UTF8 non-.jsonl stray file must not break fingerprint"
-            );
+            let fp_after_stray = compute_ingest_fingerprint(&bout, &sdir, "2026-12-20", None).unwrap();
+            assert_eq!(fp_ab2, fp_after_stray, "non-UTF8 non-.jsonl stray file must not break fingerprint");
         }
 
         let _ = fs::remove_dir_all(&d);
@@ -4454,8 +4237,7 @@ mod tests {
 
     #[test]
     fn inv10_delta_ingest_matches_cold_ingest_zero_diff_across_edit_add_delete_and_multi_root() {
-        let root =
-            std::env::temp_dir().join(format!("klaw_store_delta_0diff_{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("klaw_store_delta_0diff_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let bout = root.join("build_single");
         let store_delta = root.join("store_delta");
@@ -4522,11 +4304,7 @@ mod tests {
         let v1_skip = ingest_build_dir(&bout, &store_delta, Some("2026-12-20")).unwrap();
         let elapsed_skip = t0.elapsed();
         assert_eq!(v1_skip.version, 1);
-        assert_eq!(
-            SEM_FILE_OPENS.with(|c| c.get()),
-            0,
-            "unchanged rerun must open 0 sem files"
-        );
+        assert_eq!(SEM_FILE_OPENS.with(|c| c.get()), 0, "unchanged rerun must open 0 sem files");
         assert!(
             elapsed_skip < std::time::Duration::from_millis(50),
             "unchanged rerun took {:?} (>= 50ms)",
@@ -4565,10 +4343,7 @@ mod tests {
             let dt_m = t_m.elapsed();
             assert_eq!(vm.count, 30_000);
             assert_eq!(vm.merkle_root, rhex);
-            eprintln!(
-                "[bench-18] 30,000-law try_verified_manifest_meta elapsed: {:?}",
-                dt_m
-            );
+            eprintln!("[bench-18] 30,000-law try_verified_manifest_meta elapsed: {:?}", dt_m);
         }
 
         // [양성 대조 1: 동일 바이트 길이 1법령 수정] 00200.jsonl 만 열람(1회), 00100/00300 승계 + Cold 0-Diff
@@ -4628,11 +4403,7 @@ mod tests {
         assert_eq!(v4_delta.version, 4);
         let cold4_dir = root.join("cold4");
         let v4_cold = ingest_build_dir(&bout, &cold4_dir, Some("2026-12-20")).unwrap();
-        assert_manifest_hashes_zero_diff(
-            &v4_delta,
-            &v4_cold,
-            "front winner law deletion + takeover",
-        );
+        assert_manifest_hashes_zero_diff(&v4_delta, &v4_cold, "front winner law deletion + takeover");
         crate::manifest::verify_store(&store_delta).unwrap();
 
         // [양성 대조 4: 이전 세대 아티팩트 변조 시 페일세이프 자기치유 복구 (INV-07)]
@@ -4650,11 +4421,7 @@ mod tests {
         let v5_healed = ingest_build_dir(&bout, &store_delta, Some("2026-12-20")).unwrap();
         let cold5_dir = root.join("cold5");
         let v5_cold = ingest_build_dir(&bout, &cold5_dir, Some("2026-12-20")).unwrap();
-        assert_manifest_hashes_zero_diff(
-            &v5_healed,
-            &v5_cold,
-            "self-heal after prev artifact corruption",
-        );
+        assert_manifest_hashes_zero_diff(&v5_healed, &v5_cold, "self-heal after prev artifact corruption");
         crate::manifest::verify_store(&store_delta).unwrap();
 
         // [양성 대조 5: 다중 샤드 루트(p00, p01) 동일 바이트 길이 수정 -> 변경 샤드 1파일만 열람 + Cold 0-Diff]
@@ -4675,13 +4442,7 @@ mod tests {
             sync_sem_manifest_from_disk(&pdir.join("sem"));
         }
         let m_store_delta = root.join("multi_store_delta");
-        let mv1 = ingest_build_dir_with_kind(
-            &multi_out,
-            &m_store_delta,
-            Some("2026-12-20"),
-            Some("ordin"),
-        )
-        .unwrap();
+        let mv1 = ingest_build_dir_with_kind(&multi_out, &m_store_delta, Some("2026-12-20"), Some("ordin")).unwrap();
         assert_eq!(mv1.version, 1);
 
         // p01의 20100.jsonl 만 동일 바이트 길이("OBL" -> "PRO")로 수정
@@ -4692,13 +4453,7 @@ mod tests {
         .unwrap();
         sync_sem_manifest_from_disk(&p01.join("sem"));
         SEM_FILE_OPENS.with(|c| c.set(0));
-        let mv2_delta = ingest_build_dir_with_kind(
-            &multi_out,
-            &m_store_delta,
-            Some("2026-12-20"),
-            Some("ordin"),
-        )
-        .unwrap();
+        let mv2_delta = ingest_build_dir_with_kind(&multi_out, &m_store_delta, Some("2026-12-20"), Some("ordin")).unwrap();
         assert_eq!(mv2_delta.version, 2);
         assert_eq!(
             SEM_FILE_OPENS.with(|c| c.get()),
@@ -4706,14 +4461,8 @@ mod tests {
             "multi-root 1-law edit must open only the 1 edited sem file"
         );
         let m_cold_dir = root.join("multi_store_cold");
-        let mv2_cold =
-            ingest_build_dir_with_kind(&multi_out, &m_cold_dir, Some("2026-12-20"), Some("ordin"))
-                .unwrap();
-        assert_manifest_hashes_zero_diff(
-            &mv2_delta,
-            &mv2_cold,
-            "multi-root same-byte-len delta vs cold",
-        );
+        let mv2_cold = ingest_build_dir_with_kind(&multi_out, &m_cold_dir, Some("2026-12-20"), Some("ordin")).unwrap();
+        assert_manifest_hashes_zero_diff(&mv2_delta, &mv2_cold, "multi-root same-byte-len delta vs cold");
         crate::manifest::verify_store(&m_store_delta).unwrap();
         assert_eq!(mv2_delta.ingest_src_hash.as_deref(), Some(INGEST_SRC_HASH));
 
@@ -4736,13 +4485,7 @@ mod tests {
         .unwrap();
         sync_sem_manifest_from_disk(&p00.join("sem"));
         SEM_FILE_OPENS.with(|c| c.set(0));
-        let mv3_full = ingest_build_dir_with_kind(
-            &multi_out,
-            &m_store_delta,
-            Some("2026-12-20"),
-            Some("ordin"),
-        )
-        .unwrap();
+        let mv3_full = ingest_build_dir_with_kind(&multi_out, &m_store_delta, Some("2026-12-20"), Some("ordin")).unwrap();
         assert_eq!(mv3_full.version, 3);
         assert_eq!(
             SEM_FILE_OPENS.with(|c| c.get()),
@@ -4750,35 +4493,16 @@ mod tests {
             "stale ingest code hash must disable slice inheritance and parse all sem files"
         );
         let m_cold3_dir = root.join("multi_store_cold3");
-        let mv3_cold =
-            ingest_build_dir_with_kind(&multi_out, &m_cold3_dir, Some("2026-12-20"), Some("ordin"))
-                .unwrap();
-        assert_manifest_hashes_zero_diff(
-            &mv3_full,
-            &mv3_cold,
-            "stale code hash full parse vs cold",
-        );
+        let mv3_cold = ingest_build_dir_with_kind(&multi_out, &m_cold3_dir, Some("2026-12-20"), Some("ordin")).unwrap();
+        assert_manifest_hashes_zero_diff(&mv3_full, &mv3_cold, "stale code hash full parse vs cold");
         crate::manifest::verify_store(&m_store_delta).unwrap();
 
         // [음성 대조 7: 입력 무변경 + 산출물 손상 시 no-op 반환 금지, 자기치유 재적재 (INV-07)]
         let surf_v3 = m_store_delta.join(mv3_full.unit_surfaces_file.as_ref().unwrap());
         fs::write(&surf_v3, b"corrupted_same_input\n").unwrap();
-        let mv4_healed = ingest_build_dir_with_kind(
-            &multi_out,
-            &m_store_delta,
-            Some("2026-12-20"),
-            Some("ordin"),
-        )
-        .unwrap();
-        assert_eq!(
-            mv4_healed.version, 4,
-            "corrupted artifact under unchanged input must not early-return"
-        );
-        assert_manifest_hashes_zero_diff(
-            &mv4_healed,
-            &mv3_cold,
-            "no-op corruption self-heal vs cold",
-        );
+        let mv4_healed = ingest_build_dir_with_kind(&multi_out, &m_store_delta, Some("2026-12-20"), Some("ordin")).unwrap();
+        assert_eq!(mv4_healed.version, 4, "corrupted artifact under unchanged input must not early-return");
+        assert_manifest_hashes_zero_diff(&mv4_healed, &mv3_cold, "no-op corruption self-heal vs cold");
         crate::manifest::verify_store(&m_store_delta).unwrap();
 
         // [양성 대조 8: 매니페스트 미갱신 + 동일 바이트 길이 수정도 stat 신원으로 탐지]
@@ -4807,31 +4531,16 @@ mod tests {
             assert!(st.success());
         }
         SEM_FILE_OPENS.with(|c| c.set(0));
-        let mv5_stale = ingest_build_dir_with_kind(
-            &multi_out,
-            &m_store_delta,
-            Some("2026-12-20"),
-            Some("ordin"),
-        )
-        .unwrap();
-        assert_eq!(
-            mv5_stale.version, 5,
-            "same-length edit under stale manifest must commit a new generation"
-        );
+        let mv5_stale = ingest_build_dir_with_kind(&multi_out, &m_store_delta, Some("2026-12-20"), Some("ordin")).unwrap();
+        assert_eq!(mv5_stale.version, 5, "same-length edit under stale manifest must commit a new generation");
         assert_eq!(
             SEM_FILE_OPENS.with(|c| c.get()),
             1,
             "stale-manifest same-length edit must parse only the edited sem file"
         );
         let m_cold5_dir = root.join("multi_store_cold5");
-        let mv5_cold =
-            ingest_build_dir_with_kind(&multi_out, &m_cold5_dir, Some("2026-12-20"), Some("ordin"))
-                .unwrap();
-        assert_manifest_hashes_zero_diff(
-            &mv5_stale,
-            &mv5_cold,
-            "stale manifest same-length edit vs cold",
-        );
+        let mv5_cold = ingest_build_dir_with_kind(&multi_out, &m_cold5_dir, Some("2026-12-20"), Some("ordin")).unwrap();
+        assert_manifest_hashes_zero_diff(&mv5_stale, &mv5_cold, "stale manifest same-length edit vs cold");
         crate::manifest::verify_store(&m_store_delta).unwrap();
 
         let _ = fs::remove_dir_all(&root);
@@ -4851,10 +4560,7 @@ mod tests {
         assert_eq!(xml_v1.len(), xml_v2.len());
         fs::write(d.join("body/1.xml"), xml_v2).unwrap();
         let fp2 = case_meta_fingerprint(&d).unwrap();
-        assert_ne!(
-            fp1, fp2,
-            "same-length XML edit under unchanged index must change case-meta fingerprint"
-        );
+        assert_ne!(fp1, fp2, "same-length XML edit under unchanged index must change case-meta fingerprint");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -4923,59 +4629,26 @@ mod tests {
         with_untrusted_stat_for_test(|| {
             assert!(!stat_has_unforgeable_ctime());
             SEM_JSON_PARSES.with(|c| c.set(0));
-            let v1 = ingest_build_dir_with_kind(
-                &multi_out,
-                &store_dir,
-                Some("2026-12-20"),
-                Some("ordin"),
-            )
-            .unwrap();
+            let v1 = ingest_build_dir_with_kind(&multi_out, &store_dir, Some("2026-12-20"), Some("ordin")).unwrap();
             assert_eq!(v1.version, 1);
             assert_eq!(SEM_JSON_PARSES.with(|c| c.get()), 2);
 
             SEM_JSON_PARSES.with(|c| c.set(0));
-            let v1_warm = ingest_build_dir_with_kind(
-                &multi_out,
-                &store_dir,
-                Some("2026-12-20"),
-                Some("ordin"),
-            )
-            .unwrap();
+            let v1_warm = ingest_build_dir_with_kind(&multi_out, &store_dir, Some("2026-12-20"), Some("ordin")).unwrap();
             assert_eq!(v1_warm.version, 1);
             assert_eq!(SEM_JSON_PARSES.with(|c| c.get()), 0);
 
             let m0 = fs::metadata(&target_sem).unwrap().modified().unwrap();
             fs::write(&target_sem, &edited_bytes).unwrap();
-            File::options()
-                .write(true)
-                .open(&target_sem)
-                .unwrap()
-                .set_modified(m0)
-                .unwrap();
+            File::options().write(true).open(&target_sem).unwrap().set_modified(m0).unwrap();
 
             SEM_JSON_PARSES.with(|c| c.set(0));
-            let v2_delta = ingest_build_dir_with_kind(
-                &multi_out,
-                &store_dir,
-                Some("2026-12-20"),
-                Some("ordin"),
-            )
-            .unwrap();
+            let v2_delta = ingest_build_dir_with_kind(&multi_out, &store_dir, Some("2026-12-20"), Some("ordin")).unwrap();
             assert_eq!(v2_delta.version, 2);
             assert_eq!(SEM_JSON_PARSES.with(|c| c.get()), 1);
             let cold2_dir = root.join("store_cold2");
-            let v2_cold = ingest_build_dir_with_kind(
-                &multi_out,
-                &cold2_dir,
-                Some("2026-12-20"),
-                Some("ordin"),
-            )
-            .unwrap();
-            assert_manifest_hashes_zero_diff(
-                &v2_delta,
-                &v2_cold,
-                "non-Unix stale-manifest restored-mtime delta vs cold",
-            );
+            let v2_cold = ingest_build_dir_with_kind(&multi_out, &cold2_dir, Some("2026-12-20"), Some("ordin")).unwrap();
+            assert_manifest_hashes_zero_diff(&v2_delta, &v2_cold, "non-Unix stale-manifest restored-mtime delta vs cold");
             crate::manifest::verify_store(&store_dir).unwrap();
 
             let surf_v2 = store_dir.join(v2_delta.unit_surfaces_file.as_ref().unwrap());
@@ -4984,31 +4657,13 @@ mod tests {
             let surf_mtime = fs::metadata(&surf_v2).unwrap().modified().unwrap();
             surf_bytes[6000] ^= 0x01;
             fs::write(&surf_v2, &surf_bytes).unwrap();
-            File::options()
-                .write(true)
-                .open(&surf_v2)
-                .unwrap()
-                .set_modified(surf_mtime)
-                .unwrap();
+            File::options().write(true).open(&surf_v2).unwrap().set_modified(surf_mtime).unwrap();
 
             let (_, pm_file, pm_bytes) = load_current_manifest_raw(&store_dir).unwrap();
-            assert!(
-                seal::check_seal(&store_dir, v2_delta.version, &pm_file, &v2_delta, &pm_bytes)
-                    .is_err()
-            );
-            let v3_healed = ingest_build_dir_with_kind(
-                &multi_out,
-                &store_dir,
-                Some("2026-12-20"),
-                Some("ordin"),
-            )
-            .unwrap();
+            assert!(seal::check_seal(&store_dir, v2_delta.version, &pm_file, &v2_delta, &pm_bytes).is_err());
+            let v3_healed = ingest_build_dir_with_kind(&multi_out, &store_dir, Some("2026-12-20"), Some("ordin")).unwrap();
             assert_eq!(v3_healed.version, 3);
-            assert_manifest_hashes_zero_diff(
-                &v3_healed,
-                &v2_cold,
-                "non-Unix mid-file seal corruption self-heal vs cold",
-            );
+            assert_manifest_hashes_zero_diff(&v3_healed, &v2_cold, "non-Unix mid-file seal corruption self-heal vs cold");
             crate::manifest::verify_store(&store_dir).unwrap();
         });
 
@@ -5034,22 +4689,14 @@ mod tests {
         std::os::unix::fs::symlink(&real_sem, build_dir.join("sem/000100.jsonl")).unwrap();
         std::os::unix::fs::symlink(&real_shard, build_dir.join("shards/norm-00.jsonl")).unwrap();
 
-        let fp1 =
-            compute_ingest_fingerprint_roots(&[build_dir.clone()], "2026-12-19", None).unwrap();
+        let fp1 = compute_ingest_fingerprint_roots(&[build_dir.clone()], "2026-12-19", None).unwrap();
         fs::write(&real_sem, "{\"_meta\":true}\n{\"k\":\"BBB\"}\n").unwrap();
-        let fp2 =
-            compute_ingest_fingerprint_roots(&[build_dir.clone()], "2026-12-19", None).unwrap();
+        let fp2 = compute_ingest_fingerprint_roots(&[build_dir.clone()], "2026-12-19", None).unwrap();
         fs::write(&real_shard, "{\"law\":\"000100\",\"k\":\"222\"}\n").unwrap();
         let fp3 = compute_ingest_fingerprint_roots(&[build_dir], "2026-12-19", None).unwrap();
         let _ = fs::remove_dir_all(&d);
-        assert_ne!(
-            fp1, fp2,
-            "same-length edit through symlinked sem/*.jsonl must change fingerprint"
-        );
-        assert_ne!(
-            fp2, fp3,
-            "same-length edit through symlinked shards/*.jsonl must change fingerprint"
-        );
+        assert_ne!(fp1, fp2, "same-length edit through symlinked sem/*.jsonl must change fingerprint");
+        assert_ne!(fp2, fp3, "same-length edit through symlinked shards/*.jsonl must change fingerprint");
     }
 
     #[test]

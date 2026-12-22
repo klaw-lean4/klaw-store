@@ -17,8 +17,8 @@ pub mod manifest;
 pub mod norms;
 pub mod norms_idx;
 pub mod pack;
-pub mod seal;
 pub mod search_idx;
+pub mod seal;
 
 /// `sha2` `0.11` (`digest` `0.11`) 에서 제거된 `Sha256: std::io::Write` 를 대체하는 결정적 64KiB 스트리밍 해시 헬퍼.
 ///
@@ -79,10 +79,7 @@ mod sha256_streaming_tests {
             self.calls += 1;
             // 매 3번째 호출마다 EINTR 을 주입해 재시도 루프가 바이트를 빠뜨리거나 중단하지 않음을 검증한다.
             if self.calls.is_multiple_of(3) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "simulated EINTR",
-                ));
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
             }
             if self.pos >= self.data.len() {
                 return Ok(0);
@@ -122,10 +119,7 @@ mod sha256_streaming_tests {
 
             let (n_direct, got_direct) = sha256_reader_streaming(&mut payload.as_slice()).unwrap();
             assert_eq!(n_direct, size as u64);
-            assert_eq!(
-                got_direct, expected,
-                "direct streaming mismatch at size={size}"
-            );
+            assert_eq!(got_direct, expected, "direct streaming mismatch at size={size}");
 
             let mut frag = FragmentedInterruptingReader {
                 data: &payload,
@@ -135,10 +129,7 @@ mod sha256_streaming_tests {
             };
             let (n_frag, got_frag) = sha256_reader_streaming(&mut frag).unwrap();
             assert_eq!(n_frag, size as u64);
-            assert_eq!(
-                got_frag, expected,
-                "fragmented+EINTR streaming mismatch at size={size}"
-            );
+            assert_eq!(got_frag, expected, "fragmented+EINTR streaming mismatch at size={size}");
         }
     }
 
@@ -155,10 +146,7 @@ mod sha256_streaming_tests {
                     buf[..4].copy_from_slice(b"klaw");
                     Ok(4)
                 } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "simulated disk read failure",
-                    ))
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated disk read failure"))
                 }
             }
         }
@@ -172,10 +160,7 @@ mod sha256_streaming_tests {
         let (_, orig_digest) = sha256_reader_streaming(&mut payload.as_slice()).unwrap();
         payload[98_765] ^= 0x01;
         let (_, tampered_digest) = sha256_reader_streaming(&mut payload.as_slice()).unwrap();
-        assert_ne!(
-            orig_digest, tampered_digest,
-            "1-bit flip in chunk 2 must alter SHA-256"
-        );
+        assert_ne!(orig_digest, tampered_digest, "1-bit flip in chunk 2 must alter SHA-256");
     }
 }
 
