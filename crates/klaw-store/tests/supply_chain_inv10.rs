@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const DEP_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -35,6 +37,181 @@ fn strip_yaml_comment(line: &str) -> &str {
         prev_ws = ch.is_whitespace();
     }
     line
+}
+
+/// TOML 한 줄에서 문자열 밖의 `#` 이후 주석을 잘라낸다(문자열 안 `#` 는 보존).
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    for (i, ch) in line.char_indices() {
+        if let Some(q) = quote {
+            if q == '"' && esc {
+                esc = false;
+            } else if q == '"' && ch == '\\' {
+                esc = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == '#' {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+/// `=` 오른쪽 값이 짝 맞는 괄호(인라인 테이블·배열)로 닫혔는지 판별한다(다중 줄 값 이어붙이기 대비).
+fn value_complete(value: &str) -> bool {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    for ch in value.chars() {
+        if let Some(q) = quote {
+            if q == '"' && esc {
+                esc = false;
+            } else if q == '"' && ch == '\\' {
+                esc = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else {
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    quote.is_none() && depth <= 0
+}
+
+#[derive(Debug)]
+struct TomlEntry {
+    key: String,
+    value: String,
+    line: usize,
+}
+
+#[derive(Debug)]
+struct TomlSection {
+    name: String,
+    line: usize,
+    entries: Vec<TomlEntry>,
+}
+
+/// 주석을 제거한 TOML 을 표(`[table]`/`[[table]]`) 단위 키-값으로 파싱한다.
+/// 문자열 `contains` 검사와 달리 주석이나 다른 표에 적힌 값이 요구 조건을 대신 충족하지 못한다.
+fn parse_toml_sections(text: &str) -> Vec<TomlSection> {
+    let mut sections = vec![TomlSection {
+        name: String::new(),
+        line: 0,
+        entries: Vec::new(),
+    }];
+    let mut pending: Option<(String, String, usize)> = None;
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let clean = strip_toml_comment(raw).trim();
+        if let Some((key, mut value, start)) = pending.take() {
+            value.push(' ');
+            value.push_str(clean);
+            if value_complete(&value) {
+                sections.last_mut().unwrap().entries.push(TomlEntry {
+                    key,
+                    value,
+                    line: start,
+                });
+            } else {
+                pending = Some((key, value, start));
+            }
+            continue;
+        }
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.starts_with("[[") && clean.ends_with("]]") && clean.len() >= 4 {
+            sections.push(TomlSection {
+                name: clean[2..clean.len() - 2].trim().to_string(),
+                line: line_no,
+                entries: Vec::new(),
+            });
+            continue;
+        }
+        if clean.starts_with('[') && clean.ends_with(']') && clean.len() >= 2 {
+            sections.push(TomlSection {
+                name: clean[1..clean.len() - 1].trim().to_string(),
+                line: line_no,
+                entries: Vec::new(),
+            });
+            continue;
+        }
+        if let Some((k, v)) = clean.split_once('=') {
+            let key = k.trim().to_string();
+            let value = v.trim().to_string();
+            if value_complete(&value) {
+                sections.last_mut().unwrap().entries.push(TomlEntry {
+                    key,
+                    value,
+                    line: line_no,
+                });
+            } else {
+                pending = Some((key, value, line_no));
+            }
+        }
+    }
+    sections
+}
+
+fn unquote(value: &str) -> &str {
+    let v = value.trim();
+    if v.len() >= 2
+        && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
+    {
+        &v[1..v.len() - 1]
+    } else {
+        v
+    }
+}
+
+fn table_has(sections: &[TomlSection], name: &str) -> bool {
+    sections.iter().any(|s| s.name == name)
+}
+
+fn table_value<'a>(sections: &'a [TomlSection], table: &str, key: &str) -> Option<&'a str> {
+    sections
+        .iter()
+        .find(|s| s.name == table)
+        .and_then(|s| s.entries.iter().find(|e| e.key == key))
+        .map(|e| unquote(&e.value))
+}
+
+/// `[dependencies]` 표 항목이 워크스페이스 상속(`dep.workspace = true` 또는 `{ workspace = true, .. }`)인지 판별한다.
+fn is_workspace_dep(e: &TomlEntry) -> bool {
+    if let Some(dep) = e.key.strip_suffix(".workspace") {
+        return !dep.is_empty() && unquote(&e.value) == "true";
+    }
+    let compact: String = e.value.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("workspace=true")
+}
+
+/// `uses:` 줄에서 `action@<ref>` 의 `<ref>` 부분만 바꾼다. 현재 SHA 를 하드코딩하지 않고
+/// 실제 줄에서 읽으므로 Dependabot 이 SHA 를 범프해도 대조 변이가 no-op 이 되지 않는다.
+fn retag_action(workflow: &str, action: &str, new_ref: &str) -> Option<String> {
+    let needle = format!("{action}@");
+    let at = workflow.find(&needle)?;
+    let line_start = workflow[..at].rfind('\n').map_or(0, |i| i + 1);
+    if !workflow[line_start..at].contains("uses:") {
+        return None;
+    }
+    let start = at + needle.len();
+    let rest = &workflow[start..];
+    let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+    let mut out = String::with_capacity(workflow.len());
+    out.push_str(&workflow[..start]);
+    out.push_str(new_ref);
+    out.push_str(&rest[end..]);
+    Some(out)
 }
 
 fn is_lower_hex_40(s: &str) -> bool {
@@ -97,17 +274,32 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     if trimmed == "contents: read" {
                         top_contents_read = true;
                     } else {
-                        errs.push(format!("{name}:{}: non-minimal permission `{trimmed}`", idx + 1));
+                        errs.push(format!(
+                            "{name}:{}: non-minimal permission `{trimmed}`",
+                            idx + 1
+                        ));
                     }
                     continue;
                 }
             }
-            if indent == 0 && trimmed == "permissions:" {
-                saw_top_perm = true;
-                in_top_perm = true;
+            let candidate = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start();
+            if candidate == "permissions:" || candidate.starts_with("permissions:") {
+                if indent == 0 && candidate == "permissions:" {
+                    saw_top_perm = true;
+                    in_top_perm = true;
+                } else if indent == 0 {
+                    errs.push(format!(
+                        "{name}:{}: top-level permissions must be block style `permissions: contents: read` (got `{candidate}`)",
+                        idx + 1
+                    ));
+                } else {
+                    errs.push(format!(
+                        "{name}:{}: job-level permissions override `{candidate}` is not allowed (top-level `permissions: contents: read` only)",
+                        idx + 1
+                    ));
+                }
                 continue;
             }
-            let candidate = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start();
             let key_indent = raw.len() - raw.trim_start_matches([' ', '-']).len();
             if let Some(rest) = candidate.strip_prefix("run:") {
                 let r = rest.trim();
@@ -129,7 +321,9 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
             }
         }
         if !saw_top_perm || !top_contents_read {
-            errs.push(format!("{name}: missing top-level `permissions: contents: read`"));
+            errs.push(format!(
+                "{name}: missing top-level `permissions: contents: read`"
+            ));
         }
         if uses_count == 0 {
             errs.push(format!("{name}: zero `uses:` steps"));
@@ -177,20 +371,27 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         Err(_) => errs.push("missing .github/dependabot.yml".into()),
     }
 
-    // 3. Root Cargo.toml
+    // 3. Root Cargo.toml (주석이 아니라 실제 표의 키-값으로 확인)
     let root_toml = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
-    for req in [
-        "[workspace.dependencies]",
-        "[profile.release]",
-        "overflow-checks = true",
-        "debug-assertions = true",
-    ] {
-        if !root_toml.contains(req) {
-            errs.push(format!("root Cargo.toml missing `{req}`"));
-        }
+    let root_sections = parse_toml_sections(&root_toml);
+    if !table_has(&root_sections, "workspace.dependencies") {
+        errs.push("root Cargo.toml missing `[workspace.dependencies]`".into());
     }
-    if root_toml.contains("overflow-checks = false") || root_toml.contains("debug-assertions = false") {
-        errs.push("root Cargo.toml weakens overflow-checks or debug-assertions".into());
+    let release_profile = root_sections.iter().find(|s| s.name == "profile.release");
+    if release_profile.is_none() {
+        errs.push("root Cargo.toml missing `[profile.release]`".into());
+    }
+    for key in ["overflow-checks", "debug-assertions"] {
+        let value = release_profile
+            .and_then(|p| p.entries.iter().find(|e| e.key == key))
+            .map(|e| unquote(&e.value));
+        match value {
+            Some("true") => {}
+            Some(other) => errs.push(format!(
+                "root Cargo.toml weakens `{key}` (`{other}`, expected `true`)"
+            )),
+            None => errs.push(format!("root Cargo.toml missing `{key} = true`")),
+        }
     }
 
     // 4. Member crates: no dead Cargo.lock, workspace=true deps, publish=false, rust-version="1.100", autobins=false, explicit targets
@@ -217,36 +418,46 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 errs.push(format!("dead member lockfile: crates/{cname}/Cargo.lock"));
             }
             let mtext = fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
-            for req in [
-                "publish = false",
-                "rust-version = \"1.100\"",
-                "autobins = false",
+            let sections = parse_toml_sections(&mtext);
+            for (key, display, want) in [
+                ("publish", "publish = false", "false"),
+                ("rust-version", "rust-version = \"1.100\"", "1.100"),
+                ("autobins", "autobins = false", "false"),
             ] {
-                if !mtext.contains(req) {
-                    errs.push(format!("crates/{cname}/Cargo.toml missing `{req}`"));
-                }
-            }
-            if dir.join("src/lib.rs").is_file() && !mtext.contains("[lib]") {
-                errs.push(format!("crates/{cname}/Cargo.toml missing explicit `[lib]` for src/lib.rs"));
-            }
-            if dir.join("src/main.rs").is_file() && !mtext.contains("[[bin]]") {
-                errs.push(format!("crates/{cname}/Cargo.toml missing explicit `[[bin]]` for src/main.rs"));
-            }
-            let mut in_deps = false;
-            for raw in mtext.lines() {
-                let line = raw.split('#').next().unwrap_or("").trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if line.starts_with('[') {
-                    in_deps = line == "[dependencies]"
-                        || line == "[dev-dependencies]"
-                        || line == "[build-dependencies]";
-                    continue;
-                }
-                if in_deps && !line.contains(".workspace = true") && !line.contains("workspace = true") {
+                if table_value(&sections, "package", key) != Some(want) {
                     errs.push(format!(
-                        "crates/{cname}/Cargo.toml non-workspace dependency `{line}`"
+                        "crates/{cname}/Cargo.toml missing `{display}` in [package]"
+                    ));
+                }
+            }
+            if dir.join("src/lib.rs").is_file() && !table_has(&sections, "lib") {
+                errs.push(format!(
+                    "crates/{cname}/Cargo.toml missing explicit `[lib]` for src/lib.rs"
+                ));
+            }
+            if dir.join("src/main.rs").is_file() && !table_has(&sections, "bin") {
+                errs.push(format!(
+                    "crates/{cname}/Cargo.toml missing explicit `[[bin]]` for src/main.rs"
+                ));
+            }
+            for sec in &sections {
+                if DEP_TABLES.contains(&sec.name.as_str()) {
+                    for e in &sec.entries {
+                        if !is_workspace_dep(e) {
+                            errs.push(format!(
+                                "crates/{cname}/Cargo.toml non-workspace dependency `{} = {}` in [{}] (line {})",
+                                e.key, e.value, sec.name, e.line
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                let nested_dep_table = sec.name.split('.').count() > 1
+                    && sec.name.split('.').any(|seg| DEP_TABLES.contains(&seg));
+                if sec.name.starts_with("target.") || nested_dep_table {
+                    errs.push(format!(
+                        "crates/{cname}/Cargo.toml disallowed dependency table `[{}]` (line {})",
+                        sec.name, sec.line
                     ));
                 }
             }
@@ -310,25 +521,40 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
     let tmp_base = std::env::temp_dir().join(format!("klaw_store_sc_inv10_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_base);
 
-    // POS 1: 워크플로에 가변 태그(`@v4`)가 재유입되면 거부해야 함
+    // POS 1: 워크플로에 가변 태그(`@v4`)가 재유입되면 거부해야 함.
+    // 대조 변이는 실제 `uses:` 줄에서 동적으로 읽어 @<ref> 만 바꾼다. Dependabot 범프 시나리오
+    // (upload-artifact SHA 를 다른 40자 소문자 hex 로 교체)에서도 고정본은 통과하고, 변이본은 거부돼야 한다.
     let p1 = tmp_base.join("pos_mutable_tag");
     copy_fixture(&real_root, &p1);
-    let deploy = fs::read_to_string(p1.join(".github/workflows/deploy.yml")).unwrap();
-    fs::write(
-        p1.join(".github/workflows/deploy.yml"),
-        deploy.replacen(
-            "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4",
-            "actions/upload-artifact@v4",
-            1,
-        ),
-    )
-    .unwrap();
-    assert!(
-        audit_supply_chain(&p1)
-            .iter()
-            .any(|e| e.contains("unpinned action")),
-        "mutable action tag must be rejected"
-    );
+    let deploy_original =
+        fs::read_to_string(real_root.join(".github/workflows/deploy.yml")).unwrap();
+    for bump in [None, Some("0123456789abcdef0123456789abcdef01234567")] {
+        let deploy = match bump {
+            Some(sha) => retag_action(&deploy_original, "actions/upload-artifact", sha)
+                .expect("deploy.yml must contain the upload-artifact uses step"),
+            None => deploy_original.clone(),
+        };
+        fs::write(p1.join(".github/workflows/deploy.yml"), &deploy).unwrap();
+        let clean = audit_supply_chain(&p1);
+        assert!(
+            clean.is_empty(),
+            "pinned workflow fixture must pass audit before mutation: {clean:#?}"
+        );
+        let mutated = retag_action(&deploy, "actions/upload-artifact", "v4")
+            .expect("upload-artifact uses step must be retaggable");
+        assert_ne!(mutated, deploy, "derived mutation must not be a no-op");
+        assert!(
+            mutated.contains("actions/upload-artifact@v4"),
+            "mutation must rewrite the actual SHA suffix to @v4"
+        );
+        fs::write(p1.join(".github/workflows/deploy.yml"), &mutated).unwrap();
+        assert!(
+            audit_supply_chain(&p1)
+                .iter()
+                .any(|e| e.contains("unpinned action")),
+            "mutable action tag must be rejected"
+        );
+    }
 
     // POS 2: 최소 권한 `permissions: contents: read` 누락 시 거부해야 함
     let p2 = tmp_base.join("pos_missing_perm");
@@ -369,9 +595,11 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
     let serve_toml = fs::read_to_string(p4.join("crates/klaw-serve/Cargo.toml")).unwrap();
     fs::write(
         p4.join("crates/klaw-serve/Cargo.toml"),
-        serve_toml
-            .replacen("publish = false\n", "", 1)
-            .replacen("serde.workspace = true", "serde = \"1.0\"", 1),
+        serve_toml.replacen("publish = false\n", "", 1).replacen(
+            "serde.workspace = true",
+            "serde = \"1.0\"",
+            1,
+        ),
     )
     .unwrap();
     let root_toml = fs::read_to_string(p4.join("Cargo.toml")).unwrap();
@@ -385,6 +613,118 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
     assert!(e4.iter().any(|e| e.contains("publish = false")));
     assert!(e4.iter().any(|e| e.contains("non-workspace dependency")));
     assert!(e4.iter().any(|e| e.contains("overflow-checks")));
+
+    // POS 5: 잡 단위 `permissions:` 재정의(예: `contents: write`, `write-all`)는 최상위 최소 권한만 허용하는 정책에 어긋나므로 거부해야 함
+    let p5 = tmp_base.join("pos_job_level_perm");
+    copy_fixture(&real_root, &p5);
+    let deploy = fs::read_to_string(p5.join(".github/workflows/deploy.yml")).unwrap();
+    let job_perm_variants = [
+        (
+            "  deploy:\n    needs: build\n",
+            "  deploy:\n    needs: build\n    permissions:\n      contents: write\n",
+        ),
+        (
+            "  deploy:\n    needs: build\n",
+            "  deploy:\n    needs: build\n    permissions: write-all\n",
+        ),
+    ];
+    for (anchor, replacement) in job_perm_variants {
+        let mutated = deploy.replacen(anchor, replacement, 1);
+        assert_ne!(
+            mutated, deploy,
+            "deploy.yml anchor must exist for job-level permissions fixture"
+        );
+        fs::write(p5.join(".github/workflows/deploy.yml"), &mutated).unwrap();
+        let e5 = audit_supply_chain(&p5);
+        assert!(
+            e5.iter()
+                .any(|e| e.contains("deploy.yml") && e.contains("job-level permissions")),
+            "job-level permissions override must be rejected: {e5:#?}"
+        );
+    }
+    fs::write(p5.join(".github/workflows/deploy.yml"), &deploy).unwrap();
+    assert!(
+        audit_supply_chain(&p5).is_empty(),
+        "restored deploy.yml fixture must pass audit"
+    );
+
+    // POS 6: 매니페스트 변형 — 주석 처리된 플래그, 세부/대상 한정 의존성 표, 비상속 인라인 의존성은 모두 거부해야 함
+    let p6 = tmp_base.join("pos_manifest_variants");
+    copy_fixture(&real_root, &p6);
+    let serve_orig = fs::read_to_string(p6.join("crates/klaw-serve/Cargo.toml")).unwrap();
+    let commented = serve_orig
+        .replacen("publish = false\n", "# publish = false\n", 1)
+        .replacen(
+            "rust-version = \"1.100\"\n",
+            "# rust-version = \"1.100\"\n",
+            1,
+        )
+        .replacen("autobins = false\n", "# autobins = false\n", 1);
+    assert_ne!(commented, serve_orig, "flag anchors must exist");
+    fs::write(p6.join("crates/klaw-serve/Cargo.toml"), &commented).unwrap();
+    let e6a = audit_supply_chain(&p6);
+    assert!(
+        e6a.iter().any(|e| e.contains("publish = false")),
+        "commented-out publish flag must not satisfy audit: {e6a:#?}"
+    );
+    assert!(
+        e6a.iter().any(|e| e.contains("rust-version = \"1.100\"")),
+        "commented-out rust-version flag must not satisfy audit: {e6a:#?}"
+    );
+    assert!(
+        e6a.iter().any(|e| e.contains("autobins = false")),
+        "commented-out autobins flag must not satisfy audit: {e6a:#?}"
+    );
+
+    // 세부 의존성 표 `[dependencies.<crate>]`
+    fs::write(
+        p6.join("crates/klaw-serve/Cargo.toml"),
+        format!("{serve_orig}\n[dependencies.serde]\nversion = \"1.0\"\n"),
+    )
+    .unwrap();
+    let e6b = audit_supply_chain(&p6);
+    assert!(
+        e6b.iter()
+            .any(|e| e.contains("disallowed dependency table") && e.contains("dependencies.serde")),
+        "[dependencies.serde] table must be rejected: {e6b:#?}"
+    );
+
+    // 대상 한정 의존성 표 `[target.'cfg(...)'.dependencies]`
+    fs::write(
+        p6.join("crates/klaw-serve/Cargo.toml"),
+        format!("{serve_orig}\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n"),
+    )
+    .unwrap();
+    let e6c = audit_supply_chain(&p6);
+    assert!(
+        e6c.iter().any(|e| e.contains("disallowed dependency table")
+            && e.contains("target.'cfg(unix)'.dependencies")),
+        "target-specific dependency table must be rejected: {e6c:#?}"
+    );
+
+    // 다중 줄 인라인 의존성(비상속)
+    fs::write(
+        p6.join("crates/klaw-serve/Cargo.toml"),
+        serve_orig.replacen(
+            "serde_json.workspace = true",
+            "serde_json = {\n  version = \"1.0\"\n}",
+            1,
+        ),
+    )
+    .unwrap();
+    let e6d = audit_supply_chain(&p6);
+    assert!(
+        e6d.iter()
+            .any(|e| e.contains("non-workspace dependency") && e.contains("serde_json")),
+        "multi-line inline non-workspace dependency must be rejected: {e6d:#?}"
+    );
+
+    // 원복 시 통과(음성 대조)
+    fs::write(p6.join("crates/klaw-serve/Cargo.toml"), &serve_orig).unwrap();
+    assert!(
+        audit_supply_chain(&p6).is_empty(),
+        "restored manifest fixture must pass audit"
+    );
 
     let _ = fs::remove_dir_all(&tmp_base);
 }
