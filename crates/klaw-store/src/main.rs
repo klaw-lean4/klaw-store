@@ -695,7 +695,42 @@ mod tests {
         )
         .unwrap();
         let h_ws_tc = run_sig(&ws_crate).unwrap();
-        let _ = std::fs::remove_dir_all(&tmp);
         assert_ne!(h_ws_feat, h_ws_tc, "rust-toolchain.toml channel change must rotate ingest hash");
+
+        // POS 3 (validNB): Cargo 가 허용하는 동등한 `["workspace"]` 인용 헤더 표기에서도
+        // 루트 Cargo.toml 변경이 해시에 반영되어야 함(헤더 문자열 부분일치 게이트면 누락)
+        std::fs::write(
+            tmp.join("ws/Cargo.toml"),
+            "[\"workspace\"]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n[workspace.dependencies]\nserde = { version = \"1.0\", features = [\"derive\"] }\n[profile.release]\noverflow-checks = true\ndebug-assertions = true\n",
+        )
+        .unwrap();
+        let h_ws_quoted = run_sig(&ws_crate).unwrap();
+        assert_ne!(
+            h_ws_tc, h_ws_quoted,
+            "quoted `[\"workspace\"]` header root manifest must be hashed, not skipped"
+        );
+        // NEG: 인용 헤더 표기에서도 루트 TOML 주석 변경은 해시 불변
+        std::fs::write(
+            tmp.join("ws/Cargo.toml"),
+            "# root comment\n[\"workspace\"]\nmembers = [\"crates/*\"] # inline\nresolver = \"2\"\n[workspace.dependencies]\nserde = { version = \"1.0\", features = [\"derive\"] }\n[profile.release]\noverflow-checks = true\ndebug-assertions = true\n",
+        )
+        .unwrap();
+        let h_ws_quoted_comment = run_sig(&ws_crate).unwrap();
+        assert_eq!(
+            h_ws_quoted, h_ws_quoted_comment,
+            "quoted workspace root TOML comment changes must preserve ingest hash"
+        );
+        // POS: 인용 헤더 표기에서 루트 의존성 피처 변경 시 해시 회전
+        std::fs::write(
+            tmp.join("ws/Cargo.toml"),
+            "[\"workspace\"]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n[workspace.dependencies]\nserde = { version = \"1.0\", features = [\"derive\", \"rc\"] }\n[profile.release]\noverflow-checks = true\ndebug-assertions = true\n",
+        )
+        .unwrap();
+        let h_ws_quoted_feat = run_sig(&ws_crate).unwrap();
+        assert_ne!(
+            h_ws_quoted, h_ws_quoted_feat,
+            "workspace.dependencies change under quoted `[\"workspace\"]` header must rotate ingest hash"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

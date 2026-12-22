@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 const DEP_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 const ALLOWED_WS_DEP_SUBKEYS: [&str; 4] = ["workspace", "features", "optional", "default-features"];
+const FORBIDDEN_OVERRIDE_TABLES: [&str; 2] = ["patch", "replace"];
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -74,21 +75,83 @@ fn strip_yaml_node_props(mut s: &str) -> &str {
     s
 }
 
+fn decode_quoted_hex_escape(chars: &[char], idx: &mut usize, digits: usize) -> Option<char> {
+    let end = idx.checked_add(digits)?;
+    if end > chars.len() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &c in &chars[*idx..end] {
+        let d = c.to_digit(16)?;
+        val = val.checked_mul(16)?.checked_add(d)?;
+    }
+    let ch = char::from_u32(val)?;
+    *idx = end;
+    Some(ch)
+}
+
+/// 인용 문자열 안의 백슬래시 이스케이프를 실제 문자로 디코딩한다.
+/// `\uXXXX`·`\UXXXXXXXX`(YAML 은 `\xXX` 포함)를 유니코드 스칼라로 풀어
+/// `"\u0075ses"`·`"\x75ses"` 처럼 의미상 `uses`/`permissions`/`dependencies` 인 키가 정규화를 우회하지 못하게 한다.
+fn decode_quoted_escapes(inner: &str, raw: &str, yaml: bool) -> Result<String, String> {
+    let chars: Vec<char> = inner.chars().collect();
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch != '\\' {
+            if !yaml && ch == '"' {
+                return Err(format!("unexpected quote inside TOML key `{raw}`"));
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&esc) = chars.get(i) else {
+            return Err(format!("dangling escape in quoted key `{raw}`"));
+        };
+        i += 1;
+        let decoded = match esc {
+            '0' if yaml => Some('\0'),
+            'a' if yaml => Some('\u{0007}'),
+            'b' => Some('\u{0008}'),
+            't' => Some('\t'),
+            'n' => Some('\n'),
+            'v' if yaml => Some('\u{000b}'),
+            'f' => Some('\u{000c}'),
+            'r' => Some('\r'),
+            'e' if yaml => Some('\u{001b}'),
+            ' ' if yaml => Some(' '),
+            '"' => Some('"'),
+            '/' if yaml => Some('/'),
+            '\\' => Some('\\'),
+            'N' if yaml => Some('\u{0085}'),
+            '_' if yaml => Some('\u{00a0}'),
+            'L' if yaml => Some('\u{2028}'),
+            'P' if yaml => Some('\u{2029}'),
+            'x' if yaml => decode_quoted_hex_escape(&chars, &mut i, 2),
+            'u' => decode_quoted_hex_escape(&chars, &mut i, 4),
+            'U' => decode_quoted_hex_escape(&chars, &mut i, 8),
+            _ => None,
+        };
+        match decoded {
+            Some(c) => out.push(c),
+            None if yaml => out.push(esc),
+            None => {
+                return Err(format!(
+                    "unsupported escape `\\{esc}` in quoted key `{raw}`"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn unquote_yaml_scalar(raw: &str) -> String {
     let v = strip_yaml_node_props(raw.trim()).trim();
     if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        let mut out = String::with_capacity(v.len() - 2);
-        let mut chars = v[1..v.len() - 1].chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                if let Some(nxt) = chars.next() {
-                    out.push(nxt);
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        out
+        decode_quoted_escapes(&v[1..v.len() - 1], v, true).unwrap_or_else(|_| v.to_string())
     } else if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
         v[1..v.len() - 1].replace("''", "'")
     } else {
@@ -374,21 +437,7 @@ fn unquote_toml_segment(raw: &str) -> Result<String, String> {
         if seg.len() < 2 || !seg.ends_with('"') {
             return Err(format!("unterminated quoted TOML key `{seg}`"));
         }
-        let mut out = String::with_capacity(seg.len() - 2);
-        let mut chars = seg[1..seg.len() - 1].chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next() {
-                    Some(nxt) => out.push(nxt),
-                    None => return Err(format!("dangling escape in TOML key `{seg}`")),
-                }
-            } else if ch == '"' {
-                return Err(format!("unexpected quote inside TOML key `{seg}`"));
-            } else {
-                out.push(ch);
-            }
-        }
-        Ok(out)
+        decode_quoted_escapes(&seg[1..seg.len() - 1], seg, false)
     } else if seg.starts_with('\'') {
         if seg.len() < 2 || !seg.ends_with('\'') || seg[1..seg.len() - 1].contains('\'') {
             return Err(format!("malformed literal TOML key `{seg}`"));
@@ -1218,6 +1267,44 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
     for pe in &root_doc.parse_errors {
         errs.push(format!("root Cargo.toml TOML parse error: {pe}"));
     }
+    // 루트 매니페스트의 `[patch]`/`[replace]` 소스 오버라이드 표·키(인용·이스케이프 세그먼트 포함) 차단
+    let mut root_override_headers: Vec<Vec<String>> = Vec::new();
+    for hdr in &root_doc.headers {
+        if hdr
+            .path
+            .first()
+            .is_some_and(|seg| FORBIDDEN_OVERRIDE_TABLES.contains(&seg.as_str()))
+        {
+            errs.push(format!(
+                "root Cargo.toml disallowed source override table `[{}]` (normalized `{}` at line {})",
+                hdr.raw_name,
+                hdr.path.join("."),
+                hdr.line
+            ));
+            root_override_headers.push(hdr.path.clone());
+        }
+    }
+    for entry in &root_doc.entries {
+        if root_override_headers
+            .iter()
+            .any(|bad| entry.full_path.starts_with(bad))
+        {
+            continue;
+        }
+        if entry
+            .full_path
+            .first()
+            .is_some_and(|seg| FORBIDDEN_OVERRIDE_TABLES.contains(&seg.as_str()))
+        {
+            errs.push(format!(
+                "root Cargo.toml disallowed source override key `{}` (`{} = {}` at line {})",
+                entry.full_path.join("."),
+                entry.raw_key,
+                entry.value,
+                entry.line
+            ));
+        }
+    }
     if !doc_has_header(&root_doc, &["workspace", "dependencies"]) {
         errs.push("root Cargo.toml missing `[workspace.dependencies]`".into());
     }
@@ -1262,6 +1349,45 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
             let doc = parse_toml_doc(&mtext);
             for pe in &doc.parse_errors {
                 errs.push(format!("crates/{cname}/Cargo.toml TOML parse error: {pe}"));
+            }
+
+            // 멤버 매니페스트의 `[patch]`/`[replace]` 소스 오버라이드 표·키(인용·이스케이프 세그먼트 포함) 차단
+            let mut override_headers: Vec<Vec<String>> = Vec::new();
+            for hdr in &doc.headers {
+                if hdr
+                    .path
+                    .first()
+                    .is_some_and(|seg| FORBIDDEN_OVERRIDE_TABLES.contains(&seg.as_str()))
+                {
+                    errs.push(format!(
+                        "crates/{cname}/Cargo.toml disallowed source override table `[{}]` (normalized `{}` at line {})",
+                        hdr.raw_name,
+                        hdr.path.join("."),
+                        hdr.line
+                    ));
+                    override_headers.push(hdr.path.clone());
+                }
+            }
+            for entry in &doc.entries {
+                if override_headers
+                    .iter()
+                    .any(|bad| entry.full_path.starts_with(bad))
+                {
+                    continue;
+                }
+                if entry
+                    .full_path
+                    .first()
+                    .is_some_and(|seg| FORBIDDEN_OVERRIDE_TABLES.contains(&seg.as_str()))
+                {
+                    errs.push(format!(
+                        "crates/{cname}/Cargo.toml disallowed source override key `{}` (`{} = {}` at line {})",
+                        entry.full_path.join("."),
+                        entry.raw_key,
+                        entry.value,
+                        entry.line
+                    ));
+                }
             }
 
             for (key, display) in [
@@ -1317,9 +1443,12 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
             // 모든 펼쳐진 키 경로 기준으로 의존성 항목 검증(`xworkspace = true`, `serde = "1.0"`, 최상위 `dependencies.foo = "1"` 등 전수 차단)
             let mut dep_groups: BTreeMap<(String, String), Vec<&FlatTomlEntry>> = BTreeMap::new();
             for entry in &doc.entries {
-                if disallowed_dep_tables
+                if override_headers
                     .iter()
                     .any(|bad| entry.full_path.starts_with(bad))
+                    || disallowed_dep_tables
+                        .iter()
+                        .any(|bad| entry.full_path.starts_with(bad))
                 {
                     continue;
                 }
@@ -1482,6 +1611,8 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
     }
     for uses_variant in [
         "      - \"uses\": actions/checkout@v4\n",
+        "      - \"\\u0075ses\": actions/checkout@v4\n",
+        "      - \"\\x75ses\": actions/checkout@v4\n",
         "      - uses : actions/checkout@v4\n",
         "      - {uses: actions/checkout@v4}\n",
         "      - &s {uses: actions/checkout@v4}\n",
@@ -1497,6 +1628,28 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
             "unpinned uses variant `{uses_variant}` must be rejected: {eu:#?}"
         );
     }
+    // 양성 대조: 이스케이프로 표기한 유효 고정 `uses` 는 정규화되어 통과해야 함
+    let checkout_sha = deploy_original
+        .split("actions/checkout@")
+        .nth(1)
+        .and_then(|s| s.get(..40))
+        .expect("deploy.yml must pin actions/checkout with 40-char SHA");
+    for pinned_escaped_uses in [
+        format!("      - \"\\u0075ses\": actions/checkout@{checkout_sha}\n"),
+        format!("      - \"\\x75ses\": actions/checkout@{checkout_sha}\n"),
+    ] {
+        fs::write(
+            p1.join(".github/workflows/deploy.yml"),
+            format!("{deploy_original}\n{pinned_escaped_uses}"),
+        )
+        .unwrap();
+        let ep = audit_supply_chain(&p1);
+        assert!(
+            ep.is_empty(),
+            "pinned escaped uses variant `{pinned_escaped_uses}` must pass audit: {ep:#?}"
+        );
+    }
+    fs::write(p1.join(".github/workflows/deploy.yml"), &deploy_original).unwrap();
 
     // POS 2: 최소 권한 `permissions: contents: read` 누락 시 거부해야 함
     let p2 = tmp_base.join("pos_missing_perm");
@@ -1616,6 +1769,14 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
             "  deploy:\n    needs: build\n",
             "  deploy:\n    needs: build\n    \"permissions\" : { contents: write }\n",
         ),
+        (
+            "  deploy:\n    needs: build\n",
+            "  deploy:\n    needs: build\n    \"\\u0070ermissions\": write-all\n",
+        ),
+        (
+            "  deploy:\n    needs: build\n",
+            "  deploy:\n    needs: build\n    \"\\x70ermissions\": write-all\n",
+        ),
     ];
     for (anchor, replacement) in job_perm_variants {
         let mutated = deploy.replacen(anchor, replacement, 1);
@@ -1698,6 +1859,9 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
         ),
         format!("{serve_orig}\n[\"dependencies\"]\nrayon = \"1.0\"\n"),
         format!("dependencies.rayon = \"1.0\"\n{serve_orig}"),
+        serve_orig
+            .replacen("[dependencies]", "[\"\\u0064ependencies\"]", 1)
+            .replacen("serde.workspace = true", "serde = \"1.0\"", 1),
     ];
     for mutated_manifest in bad_dep_mutations {
         fs::write(p6.join("crates/klaw-serve/Cargo.toml"), &mutated_manifest).unwrap();
@@ -1726,11 +1890,78 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
         "semantically valid quoted workspace inheritance must pass audit: {e_valid_quoted:#?}"
     );
 
+    // 양성 대조: 유니코드 이스케이프로 표기한 유효 인용 키(`\u0070ublish`, `\u0064ependencies`, `\u0077orkspace`)도 통과
+    let valid_escaped_quoted = serve_orig
+        .replacen("publish = false", "\"\\u0070ublish\" = false", 1)
+        .replacen("[dependencies]", "[\"\\u0064ependencies\"]", 1)
+        .replacen(
+            "serde.workspace = true",
+            "\"\\u0073erde\" = { \"\\u0077orkspace\" = true, features = [\"derive\"] }",
+            1,
+        );
+    assert_ne!(valid_escaped_quoted, serve_orig);
+    fs::write(
+        p6.join("crates/klaw-serve/Cargo.toml"),
+        &valid_escaped_quoted,
+    )
+    .unwrap();
+    let e_valid_escaped = audit_supply_chain(&p6);
+    assert!(
+        e_valid_escaped.is_empty(),
+        "semantically valid unicode-escaped quoted workspace keys must pass audit: {e_valid_escaped:#?}"
+    );
+
     // 원복 시 통과(음성 대조)
     fs::write(p6.join("crates/klaw-serve/Cargo.toml"), &serve_orig).unwrap();
     assert!(
         audit_supply_chain(&p6).is_empty(),
         "restored manifest fixture must pass audit"
+    );
+
+    // POS 7: 루트·멤버 매니페스트의 `[patch]`/`[replace]` 소스 오버라이드(인용·이스케이프 세그먼트, 점 키 포함) 거부
+    let p7 = tmp_base.join("pos_manifest_override");
+    copy_fixture(&real_root, &p7);
+    let root_orig = fs::read_to_string(p7.join("Cargo.toml")).unwrap();
+    for mutated_root in [
+        format!("{root_orig}\n[patch.crates-io]\nserde = {{ path = \"crates/klaw-serve\" }}\n"),
+        format!("{root_orig}\n[\"\\u0070atch\".crates-io]\nserde = {{ path = \"crates/klaw-serve\" }}\n"),
+        format!("{root_orig}\n['patch'.crates-io]\nserde = {{ path = \"crates/klaw-serve\" }}\n"),
+        format!("{root_orig}\n[replace]\n\"serde:1.0.0\" = {{ path = \"crates/klaw-serve\" }}\n"),
+        format!("patch.crates-io.serde = {{ path = \"crates/klaw-serve\" }}\n{root_orig}"),
+        format!("patch = {{ crates-io = {{ serde = {{ path = \"crates/klaw-serve\" }} }} }}\n{root_orig}"),
+    ] {
+        fs::write(p7.join("Cargo.toml"), &mutated_root).unwrap();
+        let eo = audit_supply_chain(&p7);
+        assert!(
+            eo.iter()
+                .any(|e| e.contains("root Cargo.toml") && e.contains("source override")),
+            "root manifest override mutation must be rejected:\n{mutated_root}\ngot: {eo:#?}"
+        );
+    }
+    fs::write(p7.join("Cargo.toml"), &root_orig).unwrap();
+    assert!(
+        audit_supply_chain(&p7).is_empty(),
+        "restored root manifest fixture must pass audit"
+    );
+
+    let serve_for_override = fs::read_to_string(p7.join("crates/klaw-serve/Cargo.toml")).unwrap();
+    for member_override in [
+        format!("{serve_for_override}\n[patch.crates-io]\nserde = {{ path = \"../klaw-store\" }}\n"),
+        format!("{serve_for_override}\n[\"replace\"]\n\"serde:1.0.0\" = {{ path = \"../klaw-store\" }}\n"),
+        format!("patch.crates-io.serde = {{ path = \"../klaw-store\" }}\n{serve_for_override}"),
+    ] {
+        fs::write(p7.join("crates/klaw-serve/Cargo.toml"), &member_override).unwrap();
+        let em = audit_supply_chain(&p7);
+        assert!(
+            em.iter().any(|e| e.contains("crates/klaw-serve/Cargo.toml")
+                && e.contains("source override")),
+            "member manifest override mutation must be rejected:\n{member_override}\ngot: {em:#?}"
+        );
+    }
+    fs::write(p7.join("crates/klaw-serve/Cargo.toml"), &serve_for_override).unwrap();
+    assert!(
+        audit_supply_chain(&p7).is_empty(),
+        "restored member manifest fixture must pass audit"
     );
 
     let _ = fs::remove_dir_all(&tmp_base);
