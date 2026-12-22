@@ -838,23 +838,21 @@ dependencies = [
 [[package]]
 name = "ksem-earley"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-parser?tag=v0.1.1#7f109db3651347ef0e92e36789ec2ecea74be1d2"
+source = "git+https://github.com/klaw-lean4/klaw-parser?tag=v0.1.0#a2818041627e51182cbdbbfa7b401688bc403d9e"
 
 [[package]]
 name = "ksem-front"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-parser?tag=v0.1.1#7f109db3651347ef0e92e36789ec2ecea74be1d2"
+source = "git+https://github.com/klaw-lean4/klaw-parser?tag=v0.1.0#a2818041627e51182cbdbbfa7b401688bc403d9e"
 dependencies = [
  "fancy-regex",
  "hashbrown 0.15.5",
- "klaw-spec",
  "ksem-earley",
  "num-bigint",
  "num-rational",
  "num-traits",
  "rayon",
  "rustc-hash",
- "serde",
  "serde_json",
 ]
 
