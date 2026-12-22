@@ -102,6 +102,43 @@ fn main() {
     hasher.update(toml_norm.as_bytes());
     hasher.update(&[0xffu8]);
 
+    // 워크스페이스 루트 Cargo.toml([workspace.dependencies]·[profile.release]) 및 rust-toolchain.toml 해싱 (#29):
+    // 멤버 Cargo.toml 이 `.workspace = true` 상속을 사용하므로 루트 매니페스트·툴체인 변경 시에도 해시를 회전시킨다.
+    // 루트 매니페스트는 헤더 문자열(`[workspace]`) 부분일치가 아니라 파일 실재로 판정한다:
+    // Cargo 는 `["workspace"]` 처럼 동등한 인용 헤더도 허용하므로, 문자열 게이트를 두면 그 표기에서
+    // 루트 의존성 변경이 해시에 반영되지 않는다.
+    let ws_toml = base.join("../../Cargo.toml");
+    if ws_toml.is_file() {
+        let ws_src = fs::read_to_string(&ws_toml).unwrap_or_else(|e| {
+            panic!(
+                "klaw-store/build.rs: failed to read {}: {e}",
+                ws_toml.display()
+            )
+        });
+        println!("cargo:rerun-if-changed={}", ws_toml.display());
+        let ws_norm = strip_toml_comments(&ws_src);
+        hasher.update(b"../../Cargo.toml\0");
+        hasher.update(&(ws_norm.len() as u64).to_le_bytes());
+        hasher.update(ws_norm.as_bytes());
+        hasher.update(&[0xffu8]);
+
+        let ws_tc = base.join("../../rust-toolchain.toml");
+        if ws_tc.is_file() {
+            println!("cargo:rerun-if-changed={}", ws_tc.display());
+            let tc_src = fs::read_to_string(&ws_tc).unwrap_or_else(|e| {
+                panic!(
+                    "klaw-store/build.rs: failed to read {}: {e}",
+                    ws_tc.display()
+                )
+            });
+            let tc_norm = strip_toml_comments(&tc_src);
+            hasher.update(b"../../rust-toolchain.toml\0");
+            hasher.update(&(tc_norm.len() as u64).to_le_bytes());
+            hasher.update(tc_norm.as_bytes());
+            hasher.update(&[0xffu8]);
+        }
+    }
+
     // 워크스페이스 또는 크레이트 Cargo.lock 내 `klaw-store` 전이 의존 클로저 해싱
     // (형제 크레이트 전용 의존 변경에는 불변, klaw-store 의존 패치 업데이트에는 즉시 갱신).
     for lock_cand in [base.join("Cargo.lock"), base.join("../../Cargo.lock")] {

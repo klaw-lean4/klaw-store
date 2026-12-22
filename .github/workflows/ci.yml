@@ -6,42 +6,48 @@ on:
   pull_request:
     branches: [develop, main]
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run check script
         run: bash scripts/check.sh
 
   governance:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
           toolchain: "1.100.1"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: klaw-gov-v0.1.0
+          key: klaw-gov-662aeca7c09b
       - name: Install klaw-gov
-        run: cargo install --locked --git https://github.com/klaw-lean4/klaw-spec --tag v0.1.0 klaw-gov
+        run: cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 662aeca7c09b88cadb21157d9b7e4ab3e4783b8c klaw-gov
       - name: Run governance checks
-        env:
-          GITHUB_EVENT_PATH: ${{ github.event_path }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
-          klaw-gov commit-check
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            klaw-gov pr-check
+            klaw-gov commit-check --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}"
+            klaw-gov pr-check --event "${{ github.event_path }}"
+          else
+            klaw-gov commit-check --base "${{ github.event.before }}" --head "${{ github.sha }}"
           fi
-          klaw-gov sensitive-scan --diff
+          klaw-gov sensitive-scan --all-files
           klaw-gov doc-path-check
           klaw-gov deps-check
+          klaw-gov supply-chain-check --root .
