@@ -97,9 +97,12 @@ pub fn normalize_level(kind: &str, raw_kind: &str) -> Result<String> {
             ]
             .iter()
             .any(|kw| rk.contains(kw));
+        // `klaw-xml` `kdocs::level_of` 가 `학칙`·`학교*`·`공단`·`공공기관` 을 행정규칙(4)으로
+        // 분류하는 것과 정합화한다 (`klaw-db-load` 는 school/public/pi 스냅샷을 admrul 로 매핑, #45).
         let is_admrul = [
             "행정규칙", "훈령", "예규", "고시", "지침", "공고", "지시", "규정", "규칙", "세칙",
-            "요령", "기준", "내규", "준칙", "편람", "안내", "가이드", "매뉴얼",
+            "요령", "기준", "내규", "준칙", "편람", "안내", "가이드", "매뉴얼", "학칙", "학교",
+            "공단", "공공기관",
         ]
         .iter()
         .any(|kw| rk.contains(kw));
@@ -834,18 +837,11 @@ fn parse_addendum_article_header(
     let jo: i64 = c[1]
         .parse()
         .map_err(|_| anyhow::anyhow!("부칙 조 번호가 i64 범위를 벗어남: {}", &c[1]))?;
-    let after_jo_preview = c[3].trim_start();
+    // 조 번호 0은 표제·원문자·인용 토큰·줄 끝 어느 형태로도 유효한 조 번호가 아니다.
+    // 형태를 가리지 않고 헤더 아님(Ok(None))으로 흘리면 이전 조문 본문에 흡수되거나
+    // jo=0 조문 행이 적재되므로 fail-closed 로 거부한다 (#45).
     if jo <= 0 {
-        if !starts_with_addendum_citation_token(after_jo_preview)
-            && (after_jo_preview.starts_with('(')
-                || c[3]
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_whitespace() || ('①'..='⑳').contains(&ch)))
-        {
-            bail!("부칙 조 번호 0은 유효하지 않음: {trimmed}");
-        }
-        return Ok(None);
+        bail!("부칙 조 번호 0은 유효하지 않음: {trimmed}");
     }
     let jo_br: i64 = match c.get(2) {
         Some(m) => {
@@ -3347,6 +3343,44 @@ mod tests {
     }
 
     #[test]
+    fn issue_45_cat2_admrul_school_public_kind_keywords_match_kdocs_level() {
+        // 양성: klaw-xml `kdocs::level_of` 가 행정규칙(4)으로 분류하는 학칙·학교*·공단·공공기관 종류
+        for ok in [
+            "학칙",
+            "학교",
+            "학교규정",
+            "학교규칙",
+            "학교지침",
+            "공단",
+            "공공기관",
+            "공단규정",
+            "공공기관 운영규정",
+        ] {
+            assert_eq!(
+                normalize_level("admrul", ok).unwrap(),
+                "행정규칙",
+                "admrul 이 {ok:?} 를 거부함"
+            );
+        }
+        // 음성: 빈 값·법령/자치법규 종류·미지 종류는 admrul 로 접지 않는다
+        for bad in [
+            "",
+            "   ",
+            "법률",
+            "대통령령",
+            "조례",
+            "대법원규칙",
+            "감사원규칙",
+            "알수없는종류",
+        ] {
+            assert!(
+                normalize_level("admrul", bad).is_err(),
+                "admrul 이 {bad:?} 를 통과시킴"
+            );
+        }
+    }
+
+    #[test]
     fn issue_45_cat3_addendum_part_disjointness_bigint_promul_meta_leak_and_deleted_guard() {
         let eff = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
         let mut seen = HashMap::new();
@@ -3387,6 +3421,55 @@ mod tests {
         // 음성: 부칙 제0조 표제 침묵 흡수 차단
         let zero_xml = "<법령><부칙><부칙단위><부칙공포일자>20250101</부칙공포일자><부칙내용>제1조(시행일) 시행한다.\n제0조(무효) 흡수되면 안 된다.</부칙내용></부칙단위></부칙></법령>";
         assert!(extract_addenda_articles(zero_xml, "law:1", "law:001", eff, &mut HashMap::new(), &mut 0).is_err());
+    }
+
+    #[test]
+    fn issue_45_cat3_zero_article_addendum_header_forms_fail_closed() {
+        let eff = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let mk = |body: &str| {
+            format!("<법령><부칙><부칙단위><부칙공포일자>20250101</부칙공포일자><부칙내용>{body}</부칙내용></부칙단위></부칙></법령>")
+        };
+        let parse = |body: &str| {
+            extract_addenda_articles(
+                &mk(body),
+                "law:1",
+                "law:001",
+                eff,
+                &mut HashMap::new(),
+                &mut 0,
+            )
+        };
+        // 음성: 줄 끝 `제0조`·`제0조의2`, 첫 줄, 표제·원문자·항 인용·공백 변형까지 모든 형태를 거부
+        for (label, body) in [
+            ("prev-article-eol", "제1조(시행일) 시행한다.\n제0조"),
+            ("first-line-eol", "제0조"),
+            ("branch-eol", "제1조(시행일) 시행한다.\n제0조의2"),
+            ("titled", "제1조(시행일) 시행한다.\n제0조(무효) 흡수되면 안 된다."),
+            ("circled", "제1조(시행일) 시행한다.\n제0조 ①흡수"),
+            ("paragraph-citation", "제1조(시행일) 시행한다.\n제0조 제2항 흡수?"),
+            ("spaced-suffix", "제1조(시행일) 시행한다.\n제0조 에 따른다"),
+            ("leading-zero", "제00조"),
+            ("spaced", "제 0 조"),
+        ] {
+            assert!(parse(body).is_err(), "음성 대조 {label} 가 통과함: {body}");
+        }
+
+        // 양성: 정상 부칙 조문은 표제·무표제·가지번호 모두 그대로 분리된다
+        let rows = parse("제1조(시행일) 시행한다.\n제2조(적용례) 적용한다.").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].jo, rows[0].title.as_str()), (1, "시행일"));
+        assert_eq!((rows[1].jo, rows[1].title.as_str()), (2, "적용례"));
+        let rows = parse("제1조 시행한다.\n제2조 적용한다.").unwrap();
+        assert_eq!(rows.len(), 2);
+        let rows = parse("제1조의2(준용) 준용한다.").unwrap();
+        assert_eq!((rows[0].jo, rows[0].jo_br), (1, 2));
+        // 양성: 본문 중간의 `제0조` 언급은 조 표제가 아니므로 막지 않는다
+        let rows = parse("제1조(목적) 이 조는 제0조 표기의 예를 다룬다.").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].text.contains("제0조"));
+        // 양성: 선행 숫자가 1자리 0이 아닌 조 번호는 정상 헤더
+        let rows = parse("제10조(경과조치) 적용한다.").unwrap();
+        assert_eq!((rows[0].jo, rows[0].title.as_str()), (10, "경과조치"));
     }
 
     #[test]
