@@ -290,7 +290,11 @@ fn parse_psql_timeout(value: Option<&str>) -> Result<Option<Duration>> {
     if secs == 0 {
         Ok(None)
     } else {
-        Ok(Some(Duration::from_secs(secs)))
+        let dur = Duration::from_secs(secs);
+        if Instant::now().checked_add(dur).is_none() {
+            bail!("{PSQL_TIMEOUT_ENV} 값이 지원 범위를 벗어납니다: {raw:?}");
+        }
+        Ok(Some(dur))
     }
 }
 
@@ -328,12 +332,21 @@ impl PgClient {
                 },
             }
         } else if !dsn.trim().is_empty() {
-            // DSN은 셸 단어 분할을 거치지 않고 직접 인자로 전달해 작은따옴표/공백 손상을 막는다 (#536).
+            // DSN은 셸 단어 분할을 거치지 않고 `-d` 값으로 전달해 작은따옴표/공백 손상과
+            // 선행 `-` 옵션 오인을 막는다 (#536, #45).
             // 공백뿐인 DSN은 psql 기본 로컬 접속과 같으므로 빈 DSN과 동일하게 정규화한다 (#879).
-            Self {
-                argv: vec!["psql".to_string(), dsn.to_string()],
-                display_cmd: "psql <dsn>".to_string(),
-                config_error: None,
+            if dsn.trim_start().starts_with('-') {
+                Self {
+                    argv: Vec::new(),
+                    display_cmd: "psql <dsn>".to_string(),
+                    config_error: Some("--dsn 값은 '-' 로 시작할 수 없습니다".to_string()),
+                }
+            } else {
+                Self {
+                    argv: vec!["psql".to_string(), "-d".to_string(), dsn.to_string()],
+                    display_cmd: "psql <dsn>".to_string(),
+                    config_error: None,
+                }
             }
         } else {
             Self {
@@ -366,6 +379,11 @@ impl PgClient {
         if tuples_only {
             cmd.args(["-t", "-A"]);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -395,12 +413,33 @@ impl PgClient {
         let stdout_rx = spawn_reader(child.stdout.take());
         let stderr_rx = spawn_reader(child.stderr.take());
 
-        let deadline = timeout.and_then(|limit| Instant::now().checked_add(limit));
+        let deadline = match timeout {
+            None => None,
+            Some(limit) => Some(
+                Instant::now()
+                    .checked_add(limit)
+                    .ok_or_else(|| anyhow!("psql 실행 시간 상한이 지원 범위를 벗어납니다 ({}초)", limit.as_secs()))?,
+            ),
+        };
         let status = loop {
             match child.try_wait().context("psql 종료 대기 실패")? {
                 Some(status) => break status,
                 None => {
                     if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                        #[cfg(unix)]
+                        {
+                            unsafe extern "C" {
+                                fn kill(pid: i32, sig: i32) -> i32;
+                            }
+                            if let Ok(pgid) = i32::try_from(child.id()) {
+                                if pgid > 0 {
+                                    // 래퍼 셸이 띄운 손자 psql 까지 함께 종료해 타임아웃 뒤 지연 커밋을 막는다 (#45).
+                                    unsafe {
+                                        let _ = kill(-pgid, 9);
+                                    }
+                                }
+                            }
+                        }
                         let _ = child.kill();
                         let _ = child.wait();
                         // stderr 는 짧은 유예 안에 닿는 만큼만 붙인다. 수집
@@ -1036,6 +1075,45 @@ mod tests {
         assert_eq!(parse_psql_timeout(Some("0")).unwrap(), None);
         assert!(parse_psql_timeout(Some("abc")).is_err());
         assert!(parse_psql_timeout(Some("-1")).is_err());
+        assert!(
+            parse_psql_timeout(Some("18446744073709551615")).is_err(),
+            "Instant 오버플로 타임아웃은 무제한으로 풀리지 않고 오류여야 함"
+        );
+    }
+
+    #[test]
+    fn leading_dash_dsn_is_rejected_and_normal_dsn_uses_explicit_dbname_flag() {
+        let bad = PgClient::new("-f /etc/passwd", "");
+        let err = bad.execute_script("SELECT 1").unwrap_err().to_string();
+        assert!(err.contains("--dsn") && err.contains("'-'"), "{err}");
+
+        let ok = PgClient::new("postgresql://localhost/klaw", "");
+        assert_eq!(ok.argv, vec!["psql", "-d", "postgresql://localhost/klaw"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn psql_timeout_kills_wrapper_and_grandchild_process_group() {
+        let dir = std::env::temp_dir().join(format!("klaw_pg_pgrp_45_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("late_commit.txt");
+        let cmd = format!(
+            "sh -c '(sleep 0.4; echo committed > {}) & wait'",
+            marker.display()
+        );
+        let pg = PgClient::new("", &cmd);
+        let err = pg
+            .run_psql_with_timeout("SELECT 1", true, Some(Duration::from_millis(100)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("시간 상한"), "{err}");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            !marker.exists(),
+            "타임아웃 뒤에도 손자 프로세스가 살아남아 지연 실행됨"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn output(
