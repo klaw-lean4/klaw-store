@@ -4587,6 +4587,30 @@ impl ServeState {
         Ok(CaseListResponse { total, items })
     }
 
+    fn case_section_title(jo: i32) -> &'static str {
+        match jo / 100_000 {
+            1 => "주문",
+            2 => "판결요지",
+            3 => "결정요지",
+            4 => "재결요지",
+            5 => "회답",
+            6 => "별표",
+            7 => "서식",
+            8 => "부록",
+            9 => "구조문",
+            10 => "신조문",
+            11 => "삼단비교",
+            12 => "위임정보",
+            13 => "관련법령",
+            14 => "체계도",
+            15 => "용어정의",
+            16 => "용어연계",
+            17 => "목록",
+            18 => "판시사항",
+            _ => "본문",
+        }
+    }
+
     /// 판례 상세(#922). 메타데이터·본문 절·인용 법령(그래프 간선)·발견·법령 정합성 감사를 모은다.
     pub fn case_detail(&self, raw_id: &str) -> Result<Option<CaseDetail>, String> {
         let lid = self.resolve_plane1_law_id(raw_id)?;
@@ -4606,16 +4630,9 @@ impl ServeState {
             node.name.strip_prefix("판례 ").unwrap_or("").to_string()
         });
 
-        // 본문 절: 조문 코드 상위 자리가 절 종류다(주문 1·판결요지 2·결정요지 3·재결요지 4·회답 5).
+        // 본문 절: 조문 코드 상위 자리가 절 종류다(주문 1..=판시사항 18, klaw-xml kdocs::sec_name_of 동기화).
         fn sec_title(jo: i32) -> String {
-            match jo / 100_000 {
-                1 => "주문".into(),
-                2 => "판결요지".into(),
-                3 => "결정요지".into(),
-                4 => "재결요지".into(),
-                5 => "회답".into(),
-                _ => "본문".into(),
-            }
+            ServeState::case_section_title(jo).into()
         }
         let mut sections: Vec<CaseSection> = Vec::new();
         if let Some(articles) = self.plane1_articles(node.law_id)? {
@@ -7875,6 +7892,92 @@ mod tests {
 
         let r = handle_request(&st, "GET", "/v1/cases/PREC207120");
         assert_eq!(r.status, 200);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m2s1_case_section_titles_sync_1_to_18_and_fallback() {
+        for (k, expected) in [
+            (1, "주문"),
+            (2, "판결요지"),
+            (3, "결정요지"),
+            (4, "재결요지"),
+            (5, "회답"),
+            (6, "별표"),
+            (7, "서식"),
+            (8, "부록"),
+            (9, "구조문"),
+            (10, "신조문"),
+            (11, "삼단비교"),
+            (12, "위임정보"),
+            (13, "관련법령"),
+            (14, "체계도"),
+            (15, "용어정의"),
+            (16, "용어연계"),
+            (17, "목록"),
+            (18, "판시사항"),
+        ] {
+            let base = k * 100_000;
+            assert_eq!(ServeState::case_section_title(base), expected);
+            assert_eq!(ServeState::case_section_title(base + 1), expected);
+            assert_eq!(ServeState::case_section_title(base + 99_999), expected);
+        }
+        // 음성 대조(INV-10): 일반 조문(0..99_999), 미매핑 상위 섹션(19·99), 음수 조 코드는 "본문"으로 폴백한다.
+        for jo in [0, 1, 99_999, 1_900_000, 9_900_000, -1, -100_000, i32::MIN] {
+            assert_eq!(ServeState::case_section_title(jo), "본문", "jo={jo}");
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "klaw_serve_m2s1_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        let meta_body = root.join("prec/body");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::create_dir_all(&meta_body).unwrap();
+        fs::write(
+            build_out.join("state.json"),
+            json!({"sha256": {"PREC901": "aa"}}).to_string(),
+        )
+        .unwrap();
+        fs::write(build_out.join("refs.jsonl"), "").unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "law": "PREC901", "law_name": "판례 2025다901", "art": 1_800_000_000i64,
+                    "para": 1, "item": 0, "sent": 0, "idx": 0, "mod": "DECL",
+                    "subj": "임대인", "act": "반환", "text": "임대차 종료 시 보증금 반환 의무에 관한 판시사항."
+                }),
+                json!({
+                    "law": "PREC901", "law_name": "판례 2025다901", "art": 200_000_000i64,
+                    "para": 1, "item": 0, "sent": 0, "idx": 1, "mod": "OBL",
+                    "subj": "임대인", "act": "반환", "text": "임대인은 보증금을 반환하여야 한다."
+                })
+            ),
+        )
+        .unwrap();
+        fs::write(
+            meta_body.join("901.xml"),
+            "<PrecService><판례정보일련번호>901</판례정보일련번호><사건명>보증금반환</사건명><사건번호>2025다901</사건번호><선고일자>20250101</선고일자><법원명>대법원</법원명><판시사항>보증금 반환 의무</판시사항></PrecService>",
+        )
+        .unwrap();
+        ingest_build_dir_with_case_meta(
+            &build_out,
+            &store_dir,
+            Some("2026-12-25"),
+            Some(&root.join("prec")),
+        )
+        .unwrap();
+        let st = ServeState::load(&store_dir, None, None).unwrap();
+        let detail = st.case_detail("PREC901").unwrap().unwrap();
+        let titles: Vec<&str> = detail.sections.iter().map(|s| s.title.as_str()).collect();
+        assert!(titles.contains(&"판시사항"), "sections={titles:?}");
+        assert!(titles.contains(&"판결요지"), "sections={titles:?}");
+        assert!(!titles.contains(&"본문"), "판시사항이 본문으로 폴백되면 안 됨: {titles:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
