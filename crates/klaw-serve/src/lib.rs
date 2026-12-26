@@ -4607,6 +4607,8 @@ impl ServeState {
             16 => "용어연계",
             17 => "목록",
             18 => "판시사항",
+            19 => "이유",
+            20 => "전문",
             _ => "본문",
         }
     }
@@ -4630,7 +4632,7 @@ impl ServeState {
             node.name.strip_prefix("판례 ").unwrap_or("").to_string()
         });
 
-        // 본문 절: 조문 코드 상위 자리가 절 종류다(주문 1..=판시사항 18, klaw-xml kdocs::sec_name_of 동기화).
+        // 본문 절: 조문 코드 상위 자리가 절 종류다(주문 1..=전문 20, klaw-xml kdocs::sec_name_of 동기화).
         fn sec_title(jo: i32) -> String {
             ServeState::case_section_title(jo).into()
         }
@@ -7916,14 +7918,32 @@ mod tests {
             (16, "용어연계"),
             (17, "목록"),
             (18, "판시사항"),
+            (19, "이유"),
+            (20, "전문"),
         ] {
             let base = k * 100_000;
             assert_eq!(ServeState::case_section_title(base), expected);
             assert_eq!(ServeState::case_section_title(base + 1), expected);
             assert_eq!(ServeState::case_section_title(base + 99_999), expected);
         }
-        // 음성 대조(INV-10): 일반 조문(0..99_999), 미매핑 상위 섹션(19·99), 음수 조 코드는 "본문"으로 폴백한다.
-        for jo in [0, 1, 99_999, 1_900_000, 9_900_000, -1, -100_000, i32::MIN] {
+        // 음성 대조(INV-10): 일반 조문(0..=99_999), 미매핑 상위 섹션(>=21), 음수 조 코드는 "본문"으로 폴백한다.
+        for jo in [
+            0,
+            1,
+            99_999,
+            2_100_000,
+            2_100_001,
+            2_199_999,
+            9_900_000,
+            19_000_000,
+            i32::MAX,
+            -1,
+            -99_999,
+            -100_000,
+            -1_900_000,
+            -2_000_000,
+            i32::MIN,
+        ] {
             assert_eq!(ServeState::case_section_title(jo), "본문", "jo={jo}");
         }
 
@@ -7939,30 +7959,66 @@ mod tests {
         fs::create_dir_all(&meta_body).unwrap();
         fs::write(
             build_out.join("state.json"),
-            json!({"sha256": {"PREC901": "aa"}}).to_string(),
+            json!({"sha256": {"PREC901": "aa", "PREC902": "bb"}}).to_string(),
         )
         .unwrap();
         fs::write(build_out.join("refs.jsonl"), "").unwrap();
-        fs::write(
-            build_out.join("shards/norm-00.jsonl"),
-            format!(
-                "{}\n{}\n",
-                json!({
-                    "law": "PREC901", "law_name": "판례 2025다901", "art": 1_800_000_000i64,
-                    "para": 1, "item": 0, "sent": 0, "idx": 0, "mod": "DECL",
-                    "subj": "임대인", "act": "반환", "text": "임대차 종료 시 보증금 반환 의무에 관한 판시사항."
-                }),
-                json!({
-                    "law": "PREC901", "law_name": "판례 2025다901", "art": 200_000_000i64,
-                    "para": 1, "item": 0, "sent": 0, "idx": 1, "mod": "OBL",
-                    "subj": "임대인", "act": "반환", "text": "임대인은 보증금을 반환하여야 한다."
-                })
-            ),
-        )
-        .unwrap();
+        let shard_rows = [
+            json!({
+                "law": "PREC901", "law_name": "판례 2025다901", "art": 100_000_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 0, "mod": "DECL",
+                "subj": "법원", "act": "기각", "text": "상고를 기각한다."
+            }),
+            json!({
+                "law": "PREC901", "law_name": "판례 2025다901", "art": 200_000_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 1, "mod": "OBL",
+                "subj": "임대인", "act": "반환", "text": "임대인은 보증금을 반환하여야 한다."
+            }),
+            json!({
+                "law": "PREC901", "law_name": "판례 2025다901", "art": 1_800_000_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 2, "mod": "DECL",
+                "subj": "임대인", "act": "반환", "text": "임대차 종료 시 보증금 반환 의무에 관한 판시사항."
+            }),
+            json!({
+                "law": "PREC901", "law_name": "판례 2025다901", "art": 1_900_001_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 3, "mod": "DECL",
+                "subj": "법원", "act": "판단", "text": "상고이유 제1점을 본다."
+            }),
+            json!({
+                "law": "PREC901", "law_name": "판례 2025다901", "art": 1_900_002_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 4, "mod": "DECL",
+                "subj": "법원", "act": "인정", "text": "원심의 판단은 정당하다."
+            }),
+            json!({
+                "law": "PREC901", "law_name": "판례 2025다901", "art": 2_000_001_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 5, "mod": "DECL",
+                "subj": "대법관", "act": "판결", "text": "대법관 전원의 일치된 의견으로 주문과 같이 판결한다."
+            }),
+            json!({
+                "law": "PREC902", "law_name": "판례 2025다902", "art": 1_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 0, "mod": "DECL",
+                "subj": "갑", "act": "지급", "text": "일반 조문 코드 폴백 본문."
+            }),
+            json!({
+                "law": "PREC902", "law_name": "판례 2025다902", "art": 2_100_000_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 1, "mod": "DECL",
+                "subj": "을", "act": "이행", "text": "미매핑 21번 섹션 폴백 본문."
+            }),
+        ];
+        let mut shard_jsonl = String::new();
+        for row in &shard_rows {
+            shard_jsonl.push_str(&row.to_string());
+            shard_jsonl.push('\n');
+        }
+        fs::write(build_out.join("shards/norm-00.jsonl"), shard_jsonl).unwrap();
         fs::write(
             meta_body.join("901.xml"),
             "<PrecService><판례정보일련번호>901</판례정보일련번호><사건명>보증금반환</사건명><사건번호>2025다901</사건번호><선고일자>20250101</선고일자><법원명>대법원</법원명><판시사항>보증금 반환 의무</판시사항></PrecService>",
+        )
+        .unwrap();
+        fs::write(
+            meta_body.join("902.xml"),
+            "<PrecService><판례정보일련번호>902</판례정보일련번호><사건명>폴백대조</사건명><사건번호>2025다902</사건번호><선고일자>20250102</선고일자><법원명>대법원</법원명><판시사항>폴백 대조</판시사항></PrecService>",
         )
         .unwrap();
         ingest_build_dir_with_case_meta(
@@ -7975,9 +8031,30 @@ mod tests {
         let st = ServeState::load(&store_dir, None, None).unwrap();
         let detail = st.case_detail("PREC901").unwrap().unwrap();
         let titles: Vec<&str> = detail.sections.iter().map(|s| s.title.as_str()).collect();
-        assert!(titles.contains(&"판시사항"), "sections={titles:?}");
-        assert!(titles.contains(&"판결요지"), "sections={titles:?}");
-        assert!(!titles.contains(&"본문"), "판시사항이 본문으로 폴백되면 안 됨: {titles:?}");
+        assert_eq!(
+            titles,
+            vec!["주문", "판결요지", "판시사항", "이유", "전문"],
+            "인접 19(이유)와 20(전문)이 하나의 본문으로 합쳐지지 않고 분리되어야 함: {titles:?}"
+        );
+        assert!(!titles.contains(&"본문"), "1..=20 섹션이 본문으로 폴백되면 안 됨: {titles:?}");
+        assert_eq!(
+            detail.sections[3].text,
+            "상고이유 제1점을 본다.\n원심의 판단은 정당하다.",
+            "동일 섹션(19 이유) 내부 연속 조문은 하나로 병합되어야 함"
+        );
+        assert_eq!(
+            detail.sections[4].text,
+            "대법관 전원의 일치된 의견으로 주문과 같이 판결한다.",
+            "인접한 20(전문)은 19(이유)와 합쳐지지 않고 별도 섹션으로 분리되어야 함"
+        );
+
+        let detail_fb = st.case_detail("PREC902").unwrap().unwrap();
+        let titles_fb: Vec<&str> = detail_fb.sections.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles_fb, vec!["본문"], "일반 조문·미매핑 >=21 코드는 본문 폴백 유지: {titles_fb:?}");
+        assert_eq!(
+            detail_fb.sections[0].text,
+            "일반 조문 코드 폴백 본문.\n미매핑 21번 섹션 폴백 본문."
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
