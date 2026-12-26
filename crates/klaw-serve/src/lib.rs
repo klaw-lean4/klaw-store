@@ -687,6 +687,10 @@ fn normalize_finding_kind(raw: &str) -> String {
         | "duplicateArticle" | "addendumDangling" | "addendumDateClash" | "paraJump"
         | "itemJump" | "delegationUnreceived" | "citeOrder" | "invalidDate" | "repeatedWord"
         | "junyongCycle" | "unconstitutionalAmendedAfter" | "unconstitutionalInForce"
+        // klaw-verify 교차 검증 방출 kind: 대법원 위임입법 무효 판시(--prec)·
+        // 유권해석↔현행 행정규칙 충돌(--expc, 해석일자 미상 포함).
+        | "ultraViresInForce" | "ultraViresAmendedAfter"
+        | "expcConflictInForce" | "expcConflictAmendedAfter" | "expcConflictDateUnknown"
         | "provisionExpired" | "effectiveDate" => raw.to_string(),
         other if other.contains("Deleg") || other.contains("deleg") => "deleg".into(),
         other if other.contains("cap") || other.contains("Cap") => "cap".into(),
@@ -14640,6 +14644,234 @@ done
         assert!(is_mechanical_signal_kind("delegationUnreceived"));
         assert!(!is_mechanical_signal_kind("danglingPara"));
         assert!(!is_mechanical_signal_kind("conflict"));
+    }
+
+    #[test]
+    fn m2s3c_normalize_finding_kind_preserves_ultra_vires_and_expc_conflict_kinds() {
+        // klaw-verify 교차 검증이 방출하는 kind(대법원 위임입법 무효 판시 계열·
+        // 유권해석↔현행 행정규칙 충돌 계열, 해석일자 미상 포함)이 fault 폴백으로 뭉개지지 않아야 한다.
+        let known = [
+            "ultraViresInForce",
+            "ultraViresAmendedAfter",
+            "expcConflictInForce",
+            "expcConflictAmendedAfter",
+            "expcConflictDateUnknown",
+        ];
+        for k in known {
+            assert_eq!(normalize_finding_kind(k), k, "normalize_finding_kind({k})");
+        }
+        // 음성 대조: 대소문자 드리프트·미지 kind 는 기존 fault 폴백을 유지한다.
+        assert_eq!(normalize_finding_kind("ultraviresInForce"), "fault");
+        assert_eq!(normalize_finding_kind("expcConflictInforce"), "fault");
+        assert_eq!(normalize_finding_kind("ultraViresInForcex"), "fault");
+        assert_eq!(normalize_finding_kind("unknownKind"), "fault");
+        // 기존 위헌 결정 계열 보존과 기계 신호 분리는 그대로다.
+        assert_eq!(
+            normalize_finding_kind("unconstitutionalInForce"),
+            "unconstitutionalInForce"
+        );
+        assert_eq!(
+            normalize_finding_kind("unconstitutionalAmendedAfter"),
+            "unconstitutionalAmendedAfter"
+        );
+        for k in known {
+            assert!(!is_mechanical_signal_kind(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn m2s3c_findings_preserve_ultra_vires_and_expc_conflict_kinds_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_m2s3c_kinds_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (store_dir, _snap) = build_fixture_store_and_plane2(&dir);
+        let known = [
+            "ultraViresInForce",
+            "ultraViresAmendedAfter",
+            "expcConflictInForce",
+            "expcConflictAmendedAfter",
+            "expcConflictDateUnknown",
+        ];
+        let mut lines = String::new();
+        for k in known {
+            let row = serde_json::json!({
+                "law_a": "안전기본법",
+                "conflict_kind": k,
+                "grade": "M",
+                "lean_theorem": "",
+                "summary": format!("m2s3c {k}"),
+                "art_a": "제2조"
+            });
+            lines.push_str(&format!("{row}\n"));
+        }
+        // 음성 대조: 미지 kind 는 fault 폴백으로 남는다.
+        let unknown = serde_json::json!({
+            "law_a": "안전기본법",
+            "conflict_kind": "ultraviresInForce",
+            "grade": "M",
+            "lean_theorem": "",
+            "summary": "m2s3c unknown",
+            "art_a": "제2조"
+        });
+        lines.push_str(&format!("{unknown}\n"));
+        fs::write(store_dir.join("structural_findings.jsonl"), lines).unwrap();
+
+        let state = ServeState::load(&store_dir, None, None).unwrap();
+        let resp = handle_request(&state, "GET", "/v1/findings?law_id=law:001");
+        assert_eq!(resp.status, 200);
+        let items: Vec<VerifyFinding> = serde_json::from_slice(&resp.body).unwrap();
+        for k in known {
+            assert!(
+                items.iter().any(|f| f.finding_kind == k),
+                "{k} 보존 실패: {:?}",
+                items.iter().map(|f| f.finding_kind.as_str()).collect::<Vec<_>>()
+            );
+        }
+        assert!(items.iter().any(|f| f.finding_kind == "fault"));
+        assert!(!items
+            .iter()
+            .any(|f| f.finding_kind == "ultraviresInForce"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m2s3c_faults_jsonl_ingest_raw_conflicts_preserves_ultra_vires_and_expc_conflict_kinds() {
+        // 주경로(faults.jsonl -> ingest_build_dir -> manifest.conflicts_file -> raw_conflicts ->
+        // ServeState::load -> GET /v1/findings)에서 보조 structural_findings.jsonl 없이도
+        // 5종 교차 검증 finding_kind 가 그대로 보존되고, 중복 증인은 merged_count 로 병합되며,
+        // 대소문자 드리프트·미지 kind 는 fault 폴백으로 남는지 직접 단언한다 (INV-10, M51_8).
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_m2s3c_primary_faults_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (_aux_store, _snap) = build_fixture_store_and_plane2(&dir);
+        let build_out = dir.join("build_out");
+        let store_primary = dir.join("store_primary");
+
+        let known = [
+            "ultraViresInForce",
+            "ultraViresAmendedAfter",
+            "expcConflictInForce",
+            "expcConflictAmendedAfter",
+            "expcConflictDateUnknown",
+        ];
+        let mut fault_lines = String::new();
+        for (i, k) in known.iter().enumerate() {
+            let law_ref = if i % 2 == 0 { "001" } else { "law:001" };
+            let row = serde_json::json!({
+                "kind": k,
+                "grade": "M",
+                "law": law_ref,
+                "dst": "002",
+                "art": 2000,
+                "msg": format!("m2s3c primary {k}"),
+                "lean": ""
+            });
+            fault_lines.push_str(&format!("{row}\n"));
+        }
+        // 동일 표시 행 중복 증인 -> dedup_findings merged_count == 2 병합 확인
+        let dup_witness = serde_json::json!({
+            "kind": "ultraViresInForce",
+            "grade": "M",
+            "law": "law:001",
+            "dst": "law:002",
+            "art": 2000,
+            "msg": "m2s3c primary ultraViresInForce",
+            "lean": "KLawC.Checks.Prec.uv_1"
+        });
+        fault_lines.push_str(&format!("{dup_witness}\n"));
+        // 음성 대조: 대소문자 드리프트·미지 kind 는 fault 폴백으로 정규화된다.
+        for bad in ["ultraviresInForce", "unknownPrimaryFaultKind"] {
+            let neg = serde_json::json!({
+                "kind": bad,
+                "grade": "M",
+                "law": "001",
+                "dst": "",
+                "art": 2000,
+                "msg": format!("m2s3c primary neg {bad}"),
+                "lean": ""
+            });
+            fault_lines.push_str(&format!("{neg}\n"));
+        }
+        fs::write(build_out.join("faults.jsonl"), fault_lines).unwrap();
+        ingest_build_dir(&build_out, &store_primary, Some("2026-12-14")).unwrap();
+        assert!(
+            !store_primary.join("structural_findings.jsonl").exists(),
+            "주경로 단독 검증이므로 보조 structural_findings.jsonl 이 존재하면 안 됨"
+        );
+
+        let state = ServeState::load(&store_primary, None, None).unwrap();
+        let cf_name = state
+            .manifest
+            .conflicts_file
+            .as_deref()
+            .expect("manifest.conflicts_file must be populated by ingest_build_dir");
+        let raw_ingested: Vec<StoredConflict> =
+            load_jsonl_vec(&store_primary.join(cf_name)).unwrap();
+        for k in known {
+            assert!(
+                raw_ingested.iter().any(|c| c.conflict_kind == k),
+                "ingest_build_dir raw_conflicts 에 {k} 누락"
+            );
+        }
+
+        let resp = handle_request(&state, "GET", "/v1/findings?law_id=law:001");
+        assert_eq!(resp.status, 200);
+        let items: Vec<VerifyFinding> = serde_json::from_slice(&resp.body).unwrap();
+        for k in known {
+            let hit = items
+                .iter()
+                .find(|f| f.finding_kind == k)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "주경로 {k} 보존 실패: {:?}",
+                        items.iter().map(|f| f.finding_kind.as_str()).collect::<Vec<_>>()
+                    )
+                });
+            assert_eq!(hit.law_id, "law:001");
+            assert_eq!(hit.peer_law_id.as_deref(), Some("law:002"));
+            assert_eq!(hit.art_a, "제2조");
+            let expected_merged = if k == "ultraViresInForce" { 2 } else { 1 };
+            assert_eq!(hit.merged_count, expected_merged, "{k} merged_count");
+        }
+        // 기존 conflicts.jsonl 항목과 음성 대조 fault 폴백 공존 확인
+        assert!(items.iter().any(|f| f.finding_kind == "conflict"));
+        assert_eq!(
+            items.iter().filter(|f| f.finding_kind == "fault").count(),
+            2,
+            "음성 대조 2건은 각각 fault 로 정규화되어야 함"
+        );
+        assert!(!items.iter().any(|f| f.finding_kind == "ultraviresInForce"));
+        assert!(!items
+            .iter()
+            .any(|f| f.finding_kind == "unknownPrimaryFaultKind"));
+
+        // 기계 신호 전용 필터(signal=only)에는 5종 실질 결함이 섞이지 않아야 한다.
+        let sig_resp = handle_request(&state, "GET", "/v1/findings?law_id=law:001&signal=only");
+        assert_eq!(sig_resp.status, 200);
+        let sig_items: Vec<VerifyFinding> = serde_json::from_slice(&sig_resp.body).unwrap();
+        for k in known {
+            assert!(
+                !sig_items.iter().any(|f| f.finding_kind == k),
+                "signal=only 에 실질 결함 {k} 가 노출되면 안 됨"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
