@@ -1434,6 +1434,35 @@ struct ExtraPlane2Counts {
     findings_loaded: usize,
 }
 
+/// `verify_finding.finding_kind` 에 적재할 결함 kind 를 정규화한다.
+///
+/// 허용 목록은 `klaw-serve` `normalize_finding_kind` 와 같다(레거시 8종 + 구조 결함·
+/// M2 교차 검증 kind 28종, 총 36종 — `db/migrations/005_verify_finding_kind_domain.sql` CHECK).
+/// 정확한 이름은 그대로 보존하고, 목록 밖 값만 부분문자열 폴백(`Deleg`/`deleg`→`deleg`,
+/// `cap`/`Cap`→`cap`, `bracket`/`Bracket`→`bracket`)과 `fault` 폴백으로 접는다.
+/// `delegationUnreceived` 처럼 보존 목록 값이 부분문자열 가드에 걸리지 않도록 정확 일치를 먼저 본다.
+pub fn db_finding_kind(raw: &str) -> &str {
+    match raw {
+        "conflict" | "qty_conflict" | "def_conflict" | "typing" | "deleg" | "cap" | "bracket"
+        | "fault" => raw,
+        // 구조 결함·기계 신호 — klaw-serve 보존 목록과 같다.
+        "danglingArticle" | "danglingPara" | "danglingItem" | "danglingMok" | "danglingAnnex"
+        | "deletedArticle" | "deletedPara" | "deletedItem" | "deletedMok"
+        | "duplicateArticle" | "addendumDangling" | "addendumDateClash" | "paraJump"
+        | "itemJump" | "delegationUnreceived" | "citeOrder" | "invalidDate" | "repeatedWord"
+        | "junyongCycle" | "unconstitutionalAmendedAfter" | "unconstitutionalInForce"
+        | "provisionExpired" | "effectiveDate"
+        // klaw-verify 교차 검증 방출 kind: 대법원 위임입법 무효 판시(--prec)·
+        // 유권해석↔현행 행정규칙 충돌(--expc, 해석일자 미상 포함).
+        | "ultraViresInForce" | "ultraViresAmendedAfter"
+        | "expcConflictInForce" | "expcConflictAmendedAfter" | "expcConflictDateUnknown" => raw,
+        other if other.contains("Deleg") || other.contains("deleg") => "deleg",
+        other if other.contains("Cap") || other.contains("cap") => "cap",
+        other if other.contains("Bracket") || other.contains("bracket") => "bracket",
+        _ => "fault",
+    }
+}
+
 fn map_store_kind_to_db_kind(k: &str) -> Option<&'static str> {
     let kt = k.trim();
     if kt == "law"
@@ -1688,14 +1717,7 @@ fn write_store_plane2_pgbins(
                     };
                     let peer_opt = resolve_store_law_to_db(&c.law_b, seen_laws, latest_ver_by_key)
                         .map(|(lid, _, _, _)| lid.as_str());
-                    let fkind = match c.conflict_kind.as_str() {
-                        "conflict" | "qty_conflict" | "def_conflict" | "typing" | "deleg"
-                        | "cap" | "bracket" | "fault" => c.conflict_kind.as_str(),
-                        other if other.contains("Deleg") || other.contains("deleg") => "deleg",
-                        other if other.contains("Cap") || other.contains("cap") => "cap",
-                        other if other.contains("Bracket") || other.contains("bracket") => "bracket",
-                        _ => "fault",
-                    };
+                    let fkind = db_finding_kind(&c.conflict_kind);
                     let grade = match c.grade.as_str() {
                         "A" | "B" | "C" | "M" => c.grade.as_str(),
                         _ => "M",
@@ -2676,5 +2698,287 @@ mod tests {
         assert!(items[0]["subs"][1].get("deleted").is_none());
         assert!(items[1].get("deleted").is_none());
         assert_eq!(items[1]["subs"][0].get("deleted"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn issue_52_db_finding_kind_matches_serve_allowlist_and_migration_check() {
+        // 레거시 8종(충돌 3 · 등급 매핑 4 · fault)
+        let legacy = [
+            "conflict",
+            "qty_conflict",
+            "def_conflict",
+            "typing",
+            "deleg",
+            "cap",
+            "bracket",
+            "fault",
+        ];
+        // 구조 결함·기계 신호 23종 + M2 교차 검증 5종 — klaw-serve normalize_finding_kind 보존 목록과 같다.
+        let preserved = [
+            "danglingArticle",
+            "danglingPara",
+            "danglingItem",
+            "danglingMok",
+            "danglingAnnex",
+            "deletedArticle",
+            "deletedPara",
+            "deletedItem",
+            "deletedMok",
+            "duplicateArticle",
+            "addendumDangling",
+            "addendumDateClash",
+            "paraJump",
+            "itemJump",
+            "delegationUnreceived",
+            "citeOrder",
+            "invalidDate",
+            "repeatedWord",
+            "junyongCycle",
+            "unconstitutionalAmendedAfter",
+            "unconstitutionalInForce",
+            "provisionExpired",
+            "effectiveDate",
+            "ultraViresInForce",
+            "ultraViresAmendedAfter",
+            "expcConflictInForce",
+            "expcConflictAmendedAfter",
+            "expcConflictDateUnknown",
+        ];
+        assert_eq!(preserved.len(), 28);
+
+        // 양성: 정확 일치 값은 이름 그대로 보존된다(부분문자열 가드보다 정확 일치가 먼저다).
+        for k in legacy.iter().chain(preserved.iter()) {
+            assert_eq!(db_finding_kind(k), *k, "db_finding_kind({k})");
+        }
+        // 회귀 고정: delegationUnreceived 는 "deleg" 를 포함하지만 deleg 로 접히면 안 된다.
+        assert_eq!(
+            db_finding_kind("delegationUnreceived"),
+            "delegationUnreceived"
+        );
+        // 음성 대조: 목록 밖 값은 기존 부분문자열 폴백·fault 폴백 그대로다.
+        assert_eq!(db_finding_kind("delegationMissing"), "deleg");
+        assert_eq!(db_finding_kind("NewDelegRule"), "deleg");
+        assert_eq!(db_finding_kind("capacityCap"), "cap");
+        assert_eq!(db_finding_kind("CapLimit"), "cap");
+        assert_eq!(db_finding_kind("bracketOrder"), "bracket");
+        assert_eq!(db_finding_kind("BracketKind"), "bracket");
+        assert_eq!(db_finding_kind("ultraviresInForce"), "fault"); // 대소문자 드리프트
+        assert_eq!(db_finding_kind("expcConflictInforce"), "fault");
+        assert_eq!(db_finding_kind("unknownKind"), "fault");
+        assert_eq!(db_finding_kind(""), "fault");
+        // 범위 밖 관찰: klaw-serve 허용 목록에 없는 validityExpired 는 서빙과 같게 fault 로 접힌다.
+        assert_eq!(db_finding_kind("validityExpired"), "fault");
+
+        // 마이그레이션 005 CHECK 목록과 매핑 도메인의 양방향 정합(INV-10).
+        let sql = include_str!("../../../db/migrations/005_verify_finding_kind_domain.sql");
+        let marker = "CHECK (finding_kind IN (";
+        let start = sql.find(marker).expect("005 마이그레이션 CHECK 절 누락") + marker.len();
+        let rest = &sql[start..];
+        let end = rest.find("))").expect("005 마이그레이션 CHECK 절 끝 누락");
+        let check_set: std::collections::BTreeSet<String> = rest[..end]
+            .split('\'')
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 1)
+            .map(|(_, s)| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let expected: std::collections::BTreeSet<String> = legacy
+            .iter()
+            .chain(preserved.iter())
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(expected.len(), 36);
+        assert_eq!(
+            check_set, expected,
+            "005 CHECK 목록과 normalize 허용 목록(36종)이 어긋남"
+        );
+        assert!(!check_set.contains("validityExpired"));
+        assert!(!check_set.contains("unknownKind"));
+        // 매핑 출력은 항상 CHECK 도메인 안에 있다: 대표 양·음성 입력의 출력을 전수 확인.
+        let samples = [
+            legacy.as_slice(),
+            preserved.as_slice(),
+            &[
+                "delegationMissing",
+                "NewDelegRule",
+                "capacityCap",
+                "CapLimit",
+                "bracketOrder",
+                "BracketKind",
+                "ultraviresInForce",
+                "unknownKind",
+                "validityExpired",
+                "",
+            ][..],
+        ]
+        .concat();
+        for s in samples {
+            let out = db_finding_kind(s);
+            assert!(
+                check_set.contains(out),
+                "CHECK 밖 출력: db_finding_kind({s:?}) = {out:?}"
+            );
+        }
+    }
+
+    /// PGCOPY BINARY `verify_finding.pgbin` 에서 9개 필드를 문자열 행으로 풀어낸다(시험 전용).
+    fn decode_pgcopy_rows_for_test(bytes: &[u8]) -> Vec<Vec<Option<String>>> {
+        assert_eq!(&bytes[0..11], PGCOPY_SIGNATURE);
+        let mut pos = 19;
+        let mut rows = Vec::new();
+        loop {
+            let nf = i16::from_be_bytes([bytes[pos], bytes[pos + 1]]);
+            pos += 2;
+            if nf == -1 {
+                break;
+            }
+            let mut row = Vec::new();
+            for _ in 0..nf {
+                let len = i32::from_be_bytes([
+                    bytes[pos],
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                    bytes[pos + 3],
+                ]);
+                pos += 4;
+                if len < 0 {
+                    row.push(None);
+                } else {
+                    let l = len as usize;
+                    row.push(Some(
+                        String::from_utf8_lossy(&bytes[pos..pos + l]).into_owned(),
+                    ));
+                    pos += l;
+                }
+            }
+            rows.push(row);
+        }
+        assert_eq!(pos, bytes.len(), "PGCOPY 꼬리 바이트 수 불일치");
+        rows
+    }
+
+    #[test]
+    fn issue_52_findings_pgbin_preserves_m2_and_structural_kinds() {
+        let base = std::env::temp_dir().join(format!("klaw_db_kind_domain_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::create_dir_all(snap.join("ordin/body")).unwrap();
+        fs::write(
+            snap.join("law/body/200003.xml"),
+            r#"<법령><기본정보><법령ID>009999</법령ID><법령일련번호>200003</법령일련번호><법령명_한글>시험법</법령명_한글><법종구분>법률</법종구분><공포일자>20251215</공포일자><시행일자>20260101</시행일자></기본정보><조문><조문단위 조문키="0001000"><조문번호>1</조문번호><조문내용>제1조(목적) 시험법 본문이다.</조문내용></조문단위></조문></법령>"#,
+        )
+        .unwrap();
+        fs::write(
+            snap.join("ordin/body/900001.xml"),
+            r#"<자치법규><자치법규기본정보><자치법규ID>770001</자치법규ID><자치법규일련번호>900001</자치법규일련번호><자치법규명>서울시 안전조례</자치법규명><자치법규종류>조례</자치법규종류><공포일자>20260110</공포일자><시행일자>20260201</시행일자></자치법규기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 시장은 안전계획을 수립한다.</조문내용></조문단위></조문></자치법규>"#,
+        )
+        .unwrap();
+
+        let fetched = PgDate::new(2026, 12, 14).unwrap();
+        let kinds = vec!["law".to_string(), "ordin".to_string()];
+        let bout = base.join("bout");
+        let sdir = base.join("store");
+        fs::create_dir_all(bout.join("shards")).unwrap();
+        fs::write(
+            bout.join("laws_manifest.jsonl"),
+            concat!(
+                r#"{"kind":"법률","bare_id":"009999","law_id":"법률:009999","mst":"법률:200003","effective":"20260101","promulgated":"20251215","sha256":"s1","ordin_shard":null,"superseded":false}"#, "\n",
+                r#"{"kind":"조례","bare_id":"770001","law_id":"조례:770001","mst":"조례:900001","effective":"20260201","promulgated":"20260110","sha256":"s2","ordin_shard":"p00","superseded":false}"#, "\n"
+            ),
+        )
+        .unwrap();
+        fs::write(bout.join("refs.jsonl"), "").unwrap();
+        fs::write(
+            bout.join("shards/norm-00.jsonl"),
+            r#"{"law":"770001","law_name":"서울시 안전조례","art":1000,"para":1,"item":0,"sent":0,"idx":0,"mod":"OBL","subj":"시장","act":"수립","text":"시장은 안전계획을 수립한다."}"#.to_string() + "\n",
+        )
+        .unwrap();
+        // 기존 레거시 충돌 1행(치환 kind "의무충돌" → fault 폴백 유지 확인용)
+        fs::write(
+            bout.join("conflicts.jsonl"),
+            r#"{"grade":"B","lean":"KLawC.Checks.C0001.clash","kind":"의무충돌","a":{"law":"770001","art":"제1조"},"b":{"law":"009999","art":"제1조"}}"#.to_string() + "\n",
+        )
+        .unwrap();
+        // 수정 전에는 fault(또는 delegationUnreceived→deleg)로 접히던 방출 kind + 미지 드리프트 음성 1행.
+        let preserved_kinds = [
+            "unconstitutionalInForce",
+            "unconstitutionalAmendedAfter",
+            "ultraViresInForce",
+            "ultraViresAmendedAfter",
+            "expcConflictInForce",
+            "expcConflictAmendedAfter",
+            "expcConflictDateUnknown",
+            "danglingPara",
+            "paraJump",
+            "delegationUnreceived",
+        ];
+        let mut faults = String::new();
+        for k in preserved_kinds {
+            let row = json!({
+                "grade": "M",
+                "law": "009999",
+                "dst": "770001",
+                "art": 1000,
+                "kind": k,
+                "msg": format!("issue52 {k}"),
+            });
+            faults.push_str(&row.to_string());
+            faults.push('\n');
+        }
+        let drift = json!({
+            "grade": "M",
+            "law": "009999",
+            "dst": "770001",
+            "art": 1000,
+            "kind": "ultraviresInForce",
+            "msg": "issue52 drift",
+        });
+        faults.push_str(&drift.to_string());
+        faults.push('\n');
+        fs::write(bout.join("faults.jsonl"), faults).unwrap();
+        klaw_store::ingest::ingest_build_dir(&bout, &sdir, Some("2026-12-14")).unwrap();
+
+        let out = base.join("out");
+        let sum = stream_copy_binary_bundle_with_store(
+            &snap,
+            &kinds,
+            fetched,
+            0,
+            2,
+            &out,
+            "kind-domain",
+            Some(&sdir),
+        )
+        .unwrap();
+        // 1 충돌 + 보존 kind 10 + 드리프트 음성 1 = 12행
+        assert_eq!(sum.findings_loaded, 12);
+        let bytes = fs::read(out.join("verify_finding.pgbin")).unwrap();
+        let rows = decode_pgcopy_rows_for_test(&bytes);
+        let got: Vec<String> = rows
+            .iter()
+            .map(|r| r[4].clone().expect("finding_kind NULL"))
+            .collect();
+        for k in preserved_kinds {
+            assert!(got.iter().any(|g| g == k), "{k} 보존 실패: {got:?}");
+        }
+        assert!(!got.iter().any(|g| g == "ultraviresInForce"));
+        // 충돌 1행은 ckind "conflict" 그대로, 음성 1행(대소문자 드리프트)만 fault 로 접힌다.
+        assert_eq!(
+            got.iter().filter(|g| g.as_str() == "conflict").count(),
+            1,
+            "{got:?}"
+        );
+        assert_eq!(
+            got.iter().filter(|g| g.as_str() == "fault").count(),
+            1,
+            "{got:?}"
+        );
+        assert_eq!(
+            got.iter().filter(|g| g.as_str() == "deleg").count(),
+            0,
+            "{got:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }
