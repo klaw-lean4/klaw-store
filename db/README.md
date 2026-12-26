@@ -16,6 +16,7 @@ Rust 워크스페이스의 `crates/klaw-db`(`klaw-db` 바이너리의 하위 명
 | `db/migrations/001_core.sql` | 코어 스키마 (`raw_doc` LZ4, `law`, `law_version`, `article` 중복 조문 `ord`, `load_log`, `es_outbox`, `sync_state`, `btree_gist` + `EXCLUDE`) |
 | `db/migrations/002_deps.sql` | 의존성 간선(`law_dep_edge`), 지수 경로 폭발을 막는 1-컬럼 `UNION` 재귀 CTE(`impact_law_closure`), 최단 역영향 경로 전용 PL/pgSQL BFS(`shortest_impact_path`) |
 | `db/migrations/003_ir_verify.sql` | 13-축 정규 키 기반 IR 레코드(`norm_ir`) 및 Lean 4 검증 발견(`verify_finding`, 등급 A/B/C/M) |
+| `db/migrations/005_verify_finding_kind_domain.sql` | `verify_finding.finding_kind` CHECK 도메인을 레거시 8종 + 구조 결함·M2 교차 검증 kind 28종(총 36종)으로 확장(`003_ir_verify.sql` 뒤에 멱등 적용) |
 | `db/openapi.yaml` | Plane 1(최신 CSR) / Plane 2(과거 시점 PG `daterange`) 라우팅 읽기 전용 쿼리 API OpenAPI 3.1 명세 |
 | `db/es_index_template.json` | Elasticsearch 8.x + nori 색인 설정·매핑 (`dynamic: strict`, `dot_fold`, `decompound_mode: mixed`, `date_range`, keyword `ignore_above: 512`) |
 | `db/pgbackrest.conf.tmpl` | pgBackRest 백업 설정 템플릿 (`--data-checksums`, `lz4`, 전체 백업 2벌 보존) |
@@ -48,7 +49,8 @@ for f in \
   db/migrations/001_core.sql \
   db/migrations/002_deps.sql \
   db/migrations/003_ir_verify.sql \
-  db/migrations/004_snapshot_ext.sql
+  db/migrations/004_snapshot_ext.sql \
+  db/migrations/005_verify_finding_kind_domain.sql
 do
   psql "$PG_DSN" -v ON_ERROR_STOP=1 -f "$f"
 done
