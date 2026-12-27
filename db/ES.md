@@ -18,7 +18,8 @@ Elasticsearch 색인은 PostgreSQL 원본에서 언제든 다시 만드는 사�
 - **빈 결과는 실패다(INV-03).** 빈 사전, 문서 0건 색인, 별칭 대상 불일치는
   종료 코드 0으로 통과하지 않는다.
 - **비밀은 환경변수로만.** DSN은 `KLAW_PG_DSN`으로만 받고 인자·로그에 남기지
-  않는다. dry-run 출력에서도 마스킹한다.
+  않는다. dry-run 출력에서는 DSN과 `KLAW_ES_URL`의 `user:pass@` 인증정보를
+  모두 마스킹한다.
 
 ## 사전 준비
 
@@ -34,14 +35,16 @@ KLAW_ES_DRY_RUN=1 scripts/es-ops.sh reindex --new-index articles_v2 --prev-index
 - 색인 대상 범위(종류·건수)와 예상 소요·디스크 여유를 실측해 기록한다.
   디스크 여유가 새 색인 예상 크기의 2배 미만이면 시작하지 않는다.
 - 현재 별칭 대상을 확인해 `--prev-index`로 기록한다. 롤백 대상을 모르면
-  재색인을 시작하지 않는다(최초 색인만 `--no-prev` 명시).
+  재색인을 시작하지 않는다(최초 색인만 `--no-prev` 명시). `--prev-index`는
+  별칭 이름 자체나 새 색인 이름과 같을 수 없고, `--no-prev`와 함께 쓰지
+  않는다(실행 불가한 롤백 명령이 출력되는 경로 차단).
 - 사전이 바뀌었으면 아래 사전 동기화를 먼저 끝낸다. 기존 색인은 분석기
   정의를 유지하므로 사전 변경은 새 색인에서만 반영된다.
 
 ## 사용자 사전 동기화
 
 ```bash
-# 1. 결정적 생성 + 검사(빈 사전·빈 줄·중복 거부) + 원자 교체 + sha256 출력
+# 1. 결정적 생성 + 검사(빈 사전·빈/공백전용 줄·CR·중복 거부) + 원자 교체 + sha256 출력
 scripts/es-ops.sh userdict --raw <SNAP_DIR> --kinds law --out userdict_ko.txt
 
 # 2. 배포 전 재검사 (생성 경로와 무관하게 파일만으로 판정)
@@ -80,7 +83,8 @@ scripts/es-ops.sh reindex --new-index articles_v2 --prev-index articles_v1 --ali
 scripts/es-ops.sh verify --alias articles --index articles_v2 --min-docs <기대 하한>
 ```
 
-별칭이 새 색인을 가리키고 문서 수가 하한 이상일 때만 성공이다. 하한은
+별칭의 유일한 소유 색인이 새 색인이고(부분문자열·이중 별칭 공허 통과 금지),
+색인과 별칭의 문서 수가 서로 일치하며 하한 이상일 때만 성공이다. 하한은
 재색인 전 실측 건수에서 정하며 0은 허용하지 않는다.
 
 ## 증분 동기화와 정리
