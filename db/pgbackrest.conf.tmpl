@@ -1,10 +1,10 @@
 # pgBackRest 설정 템플릿 (#147 2b)
-# 실제 배포 시 경로(<PGDATA>, <BACKUP_REPO>)와 사용자 계정을 환경에 맞게 채워 사용한다.
+# 실제 배포 시 경로(<PGDATA>, <BACKUP_REPO>)와 stanza(<STANZA>)를 환경에 맞게 채워 사용한다.
 # 클러스터 초기화 시 반드시 `initdb --data-checksums` 를 사용한다.
 #
 # PostgreSQL postgresql.conf 권장 항목:
 #   archive_mode = on
-#   archive_command = 'pgbackrest --stanza=klaw archive-push %p'
+#   archive_command = 'pgbackrest --stanza=<STANZA> archive-push %p'
 #   wal_level = replica
 #   archive_timeout = 300
 #   max_wal_senders = 3
@@ -24,6 +24,6 @@ process-max=2
 log-level-console=info
 log-level-file=detail
 
-[klaw]
+[<STANZA>]
 pg1-path=<PGDATA>
 pg1-port=5432

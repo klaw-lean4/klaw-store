@@ -9,9 +9,9 @@
 #   KLAW_PGDATA        PostgreSQL 데이터 디렉터리 (initdb --data-checksums 전제)
 #   KLAW_BACKUP_REPO   백업 저장소 경로 (운영 디스크와 분리된 보관 위치)
 # 선택 환경변수:
-#   KLAW_PGBACKREST_STANZA    stanza 이름 (기본 klaw)
+#   KLAW_PGBACKREST_STANZA    stanza 이름 (기본 klaw, [A-Za-z0-9_-]+)
 #   KLAW_PGBACKREST_CONFIG    렌더링된 설정 파일 경로 (기본 ./pgbackrest.conf)
-#   KLAW_PGBACKREST_DRY_RUN=1 명령을 실행하지 않고 출력만 한다
+#   KLAW_PGBACKREST_DRY_RUN=1 명령을 실행하지 않고 출력만 한다 (render-config 포함)
 #   KLAW_BACKUP_ALLOW_SAME_DEVICE=1  저장소와 PGDATA가 같은 장치여도 허용
 #   KLAW_BACKUP_CONFIRM_RESTORE=1    복원 실행 확인 (없으면 거부)
 #   KLAW_RPO_MAX_SECONDS      RPO 상한 초 (기본 3600)
@@ -25,21 +25,70 @@ CONFIG="${KLAW_PGBACKREST_CONFIG:-./pgbackrest.conf}"
 BIN="${PGBACKREST_BIN:-pgbackrest}"
 DRY_RUN="${KLAW_PGBACKREST_DRY_RUN:-0}"
 
+PGDATA_REAL=""
+REPO_REAL=""
+STAGED_TMP=""
+
+cleanup() {
+  if [ -n "${STAGED_TMP:-}" ]; then
+    rm -f -- "$STAGED_TMP"
+  fi
+}
+trap cleanup EXIT
+
 die() { echo "pgbackrest.sh: $*" >&2; exit 1; }
+
+# 경로를 정규화한다: 후행 '/', '..', 심볼릭 링크 별칭을 모두 해소한다.
+# 아직 존재하지 않는 꼬리 부분은 그대로 두고 존재하는 접두부만 해소한다.
+canonical_path() {
+  realpath -m -- "$1"
+}
+
+# 아직 없는 경로면 가장 가까운 기존 조상 디렉터리를 돌려준다.
+nearest_existing() {
+  local p="$1"
+  while [ ! -e "$p" ] && [ "$p" != "/" ]; do
+    p="$(dirname -- "$p")"
+  done
+  printf '%s\n' "$p"
+}
+
+# 정규화된 절대 경로 기준: $1 이 $2 와 같거나 그 안에 있으면 0.
+path_is_within() {
+  local child="$1" parent="$2"
+  [ "$child" = "$parent" ] && return 0
+  case "$child/" in "${parent%/}"/*) return 0 ;; esac
+  return 1
+}
 
 require_env() {
   [ -n "${KLAW_PGDATA:-}" ] || die "KLAW_PGDATA is required"
   [ -n "${KLAW_BACKUP_REPO:-}" ] || die "KLAW_BACKUP_REPO is required"
   case "$KLAW_PGDATA" in /*) ;; *) die "KLAW_PGDATA must be an absolute path" ;; esac
   case "$KLAW_BACKUP_REPO" in /*) ;; *) die "KLAW_BACKUP_REPO must be an absolute path" ;; esac
-  # 저장소 분리: 어느 쪽도 다른 쪽 안에 있으면 같은 장애로 함께 잃는다.
-  case "$KLAW_BACKUP_REPO/" in "$KLAW_PGDATA"/*) die "backup repo must not be inside PGDATA" ;; esac
-  case "$KLAW_PGDATA/" in "$KLAW_BACKUP_REPO"/*) die "PGDATA must not be inside backup repo" ;; esac
-  if [ "${KLAW_BACKUP_ALLOW_SAME_DEVICE:-0}" != 1 ] \
-     && [ -d "$KLAW_PGDATA" ] && [ -d "$KLAW_BACKUP_REPO" ]; then
-    local dev_pg dev_repo
-    dev_pg="$(stat -c %d "$KLAW_PGDATA")"
-    dev_repo="$(stat -c %d "$KLAW_BACKUP_REPO")"
+  # stanza 이름은 렌더링되는 설정의 섹션 헤더가 되므로 안전한 문자만 허용한다.
+  case "$STANZA" in
+    ''|*[!A-Za-z0-9_-]*) die "KLAW_PGBACKREST_STANZA must match [A-Za-z0-9_-]+: $STANZA" ;;
+  esac
+  PGDATA_REAL="$(canonical_path "$KLAW_PGDATA")" || die "cannot resolve KLAW_PGDATA: $KLAW_PGDATA"
+  REPO_REAL="$(canonical_path "$KLAW_BACKUP_REPO")" || die "cannot resolve KLAW_BACKUP_REPO: $KLAW_BACKUP_REPO"
+  # 저장소 분리: 정규화한 경로가 같거나 어느 쪽이 다른 쪽 안에 있으면 같은
+  # 장애로 함께 잃는다. 후행 '/', '..', 심볼릭 링크 별칭도 여기서 걸린다.
+  [ "$PGDATA_REAL" != "$REPO_REAL" ] \
+    || die "backup repo must not equal PGDATA"
+  if path_is_within "$REPO_REAL" "$PGDATA_REAL"; then
+    die "backup repo must not be inside PGDATA"
+  fi
+  if path_is_within "$PGDATA_REAL" "$REPO_REAL"; then
+    die "PGDATA must not be inside backup repo"
+  fi
+  # 저장소 리프가 아직 없어도 가장 가까운 기존 조상으로 같은 장치인지 판정한다.
+  if [ "${KLAW_BACKUP_ALLOW_SAME_DEVICE:-0}" != 1 ]; then
+    local anc_pg anc_repo dev_pg dev_repo
+    anc_pg="$(nearest_existing "$PGDATA_REAL")"
+    anc_repo="$(nearest_existing "$REPO_REAL")"
+    dev_pg="$(stat -c %d -- "$anc_pg")" || die "cannot stat $anc_pg"
+    dev_repo="$(stat -c %d -- "$anc_repo")" || die "cannot stat $anc_repo"
     [ "$dev_pg" != "$dev_repo" ] \
       || die "backup repo is on the same device as PGDATA; separate storage required (override: KLAW_BACKUP_ALLOW_SAME_DEVICE=1)"
   fi
@@ -56,24 +105,57 @@ run() {
   "$BIN" "$@"
 }
 
-cmd_render_config() {
-  require_env
-  [ -f "$TEMPLATE" ] || die "template not found: $TEMPLATE"
-  local tmp
-  tmp="$(mktemp)"
-  # 경로에 sed 구분자·앰퍼샌드가 있어도 안전하게 치환한다.
-  PGDATA_VAL="$KLAW_PGDATA" REPO_VAL="$KLAW_BACKUP_REPO" python3 - "$TEMPLATE" "$tmp" <<'PY'
+render_template() {
+  # $1 = 출력 파일 또는 "-" (표준출력). 경로에 sed 구분자·앰퍼샌드가 있어도
+  # 안전하게 치환하고, 플레이스홀더가 남으면 실패한다.
+  PGDATA_VAL="$KLAW_PGDATA" REPO_VAL="$KLAW_BACKUP_REPO" STANZA_VAL="$STANZA" \
+    python3 - "$TEMPLATE" "$1" <<'PY'
 import os, sys
 src, dst = sys.argv[1], sys.argv[2]
 text = open(src, encoding="utf-8").read()
 text = text.replace("<PGDATA>", os.environ["PGDATA_VAL"])
 text = text.replace("<BACKUP_REPO>", os.environ["REPO_VAL"])
-if "<PGDATA>" in text or "<BACKUP_REPO>" in text:
-    sys.exit("placeholder left unrendered")
-open(dst, "w", encoding="utf-8").write(text)
+text = text.replace("<STANZA>", os.environ["STANZA_VAL"])
+for ph in ("<PGDATA>", "<BACKUP_REPO>", "<STANZA>"):
+    if ph in text:
+        sys.exit("placeholder left unrendered: " + ph)
+if dst == "-":
+    sys.stdout.write(text)
+else:
+    with open(dst, "w", encoding="utf-8") as fh:
+        fh.write(text)
 PY
+}
+
+cmd_render_config() {
+  require_env
+  [ -f "$TEMPLATE" ] || die "template not found: $TEMPLATE"
+  if [ "$DRY_RUN" = 1 ]; then
+    # dry-run 은 설정 파일을 쓰지 않는다: 렌더 결과만 표준출력으로 보여 준다.
+    render_template "-"
+    echo "dry-run: would render $CONFIG (stanza=$STANZA)" >&2
+    return 0
+  fi
+  local cfg_dir tmp
+  cfg_dir="$(dirname -- "$CONFIG")"
+  [ -d "$cfg_dir" ] || die "config directory not found: $cfg_dir"
+  # 같은 디렉터리에 임시 파일을 만들어 원자적 교체(INV-07)한다: 다른 마운트로
+  # 건너가는 mv 실패와 /tmp 임시 파일 누수를 막는다.
+  tmp="$(mktemp "$cfg_dir/.pgbackrest.conf.XXXXXX")" \
+    || die "cannot create temp file in $cfg_dir"
+  STAGED_TMP="$tmp"
+  if ! render_template "$tmp"; then
+    rm -f -- "$tmp"
+    STAGED_TMP=""
+    die "render-config failed; $CONFIG left untouched"
+  fi
   # 원자적 교체 (INV-07): 부분 기록된 설정이 남지 않게 한다.
-  mv "$tmp" "$CONFIG"
+  if ! mv -f -- "$tmp" "$CONFIG"; then
+    rm -f -- "$tmp"
+    STAGED_TMP=""
+    die "failed to install $CONFIG"
+  fi
+  STAGED_TMP=""
   echo "rendered $CONFIG (stanza=$STANZA)"
 }
 
@@ -116,13 +198,20 @@ cmd_restore() {
   case "$target" in /*) ;; *) die "restore target must be an absolute path" ;; esac
   [ "${KLAW_BACKUP_CONFIRM_RESTORE:-0}" = 1 ] \
     || die "restore refused: set KLAW_BACKUP_CONFIRM_RESTORE=1 after confirming the target"
-  [ "$target" != "$KLAW_PGDATA" ] \
-    || die "restore target must not be the live PGDATA"
-  if [ -d "$target" ] && [ -n "$(ls -A "$target")" ]; then
+  # 복원 대상은 정규화한 뒤 운영 PGDATA·백업 저장소와 같거나 그 안이면 거부한다.
+  local target_real
+  target_real="$(canonical_path "$target")" || die "cannot resolve restore target: $target"
+  if path_is_within "$target_real" "$PGDATA_REAL"; then
+    die "restore target must not be the live PGDATA or inside it: $target"
+  fi
+  if path_is_within "$target_real" "$REPO_REAL"; then
+    die "restore target must not be the backup repo or inside it: $target"
+  fi
+  if [ -d "$target_real" ] && [ -n "$(ls -A "$target_real")" ]; then
     die "restore target is not empty: $target"
   fi
-  run --stanza="$STANZA" --config="$CONFIG" --pg1-path="$target" restore
-  echo "restore finished into $target; verify with: klaw-db backup-verify --live-dsn <LIVE_DSN> --restored-dsn <RESTORED_DSN>"
+  run --stanza="$STANZA" --config="$CONFIG" --pg1-path="$target_real" restore
+  echo "restore finished into $target_real; verify with: klaw-db backup-verify --live-dsn <LIVE_DSN> --restored-dsn <RESTORED_DSN>"
 }
 
 cmd_rpo() {
@@ -141,6 +230,16 @@ import json, os, sys, time
 info = json.loads(os.environ["INFO_JSON"])
 backups = []
 for stanza in info:
+    status = stanza.get("status")
+    code = status.get("code") if isinstance(status, dict) else None
+    if isinstance(code, bool) or not isinstance(code, int) or code != 0:
+        message = status.get("message") if isinstance(status, dict) else None
+        print(
+            f"rpo: stanza {stanza.get('name', '?')} status code={code!r} message={message!r}; "
+            "RPO unknown (treated as breach)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     backups.extend(stanza.get("backup") or [])
 if not backups:
     # 백업 0건을 RPO 충족으로 세지 않는다 (INV-03).
@@ -150,6 +249,10 @@ latest_stop = max(b["timestamp"]["stop"] for b in backups)
 rpo = int(time.time()) - int(latest_stop)
 limit = int(os.environ["RPO_MAX"])
 print(f"rpo_seconds={rpo} rpo_max_seconds={limit} backups={len(backups)}")
+if rpo < 0:
+    # 음수 RPO 는 백업 시각이 미래라는 뜻(시계 오차·위조)이므로 충족으로 세지 않는다.
+    print(f"rpo breach: negative rpo ({rpo}s) — backup timestamp is in the future (clock skew?)", file=sys.stderr)
+    sys.exit(1)
 if rpo > limit:
     print(f"rpo breach: {rpo}s > {limit}s", file=sys.stderr)
     sys.exit(1)
