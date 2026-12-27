@@ -6,6 +6,8 @@ for sh_file in scripts/*.sh; do
   bash -n "$sh_file"
 done
 
+bash scripts/test_pgbackrest.sh
+
 cargo build --locked --workspace
 cargo test --locked --workspace
 

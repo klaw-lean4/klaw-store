@@ -6,6 +6,7 @@
 #   archive_mode = on
 #   archive_command = 'pgbackrest --stanza=klaw archive-push %p'
 #   wal_level = replica
+#   archive_timeout = 300
 #   max_wal_senders = 3
 #   shared_buffers = 2GB
 #   work_mem = 64MB
@@ -15,6 +16,7 @@
 repo1-path=<BACKUP_REPO>
 repo1-retention-full=2
 repo1-retention-diff=7
+repo1-retention-archive-type=diff
 compress-type=lz4
 compress-level=3
 start-fast=y
