@@ -236,6 +236,55 @@ expect_rc "restore onto regular file target rejected" nz \
   env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-regular-file"
 expect_err_grep "restore regular file message" "not a directory"
 
+# BLK 회귀: LF-only 파일명만 있는 비어 있지 않은 복원 대상·테이블스페이스 매핑 대상을
+# 빈 디렉터리로 오판하지 않는다. `ls -A` 출력을 command substitution 으로 문자열화하면
+# 끝의 개행이 모두 제거되어 빈 문자열이 되므로, 항목 존재를 직접 검사해야 한다.
+mkdir -p "$TMP/restore-lf-only" "$TMP/restore-lf-ts" "$TMP/tblspc-lf-only"
+touch -- "$TMP/restore-lf-only/"$'\n'
+touch -- "$TMP/tblspc-lf-only/"$'\n'
+: > "$FAKE_LOG"
+expect_rc "restore into target with LF-only filename rejected" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-lf-only"
+expect_err_grep "restore LF-only target not empty message" "not empty"
+expect_rc "restore with LF-only tablespace-map-all rejected" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore \
+    --target "$TMP/restore-lf-ts" --tablespace-map-all "$TMP/tblspc-lf-only"
+expect_err_grep "restore LF-only tablespace not empty message" "not empty"
+if [ -s "$FAKE_LOG" ]; then
+  bad "LF-only non-empty restore targets must not invoke pgbackrest"
+else
+  ok "LF-only non-empty restore targets must not invoke pgbackrest"
+fi
+# 양성 대조(INV-10): 같은 경로에서 LF-only 항목만 치우면 통과해야 한다.
+rm -f -- "$TMP/restore-lf-only/"$'\n' "$TMP/tblspc-lf-only/"$'\n'
+: > "$FAKE_LOG"
+expect_rc "restore into emptied LF-only target succeeds (positive control)" 0 \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-lf-only"
+expect_rc "restore with emptied LF-only tablespace-map-all succeeds (positive control)" 0 \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore \
+    --target "$TMP/restore-lf-ts" --tablespace-map-all "$TMP/tblspc-lf-only"
+
+# 점파일(숨김)만 있거나 공백 파일명만 있는 대상도 비어 있지 않음으로 거부한다.
+mkdir -p "$TMP/restore-dot-only" "$TMP/restore-space-only" "$TMP/restore-def-lf.tablespaces"
+touch -- "$TMP/restore-dot-only/.PG_VERSION"
+touch -- "$TMP/restore-space-only/ "
+touch -- "$TMP/restore-def-lf.tablespaces/"$'\n'
+: > "$FAKE_LOG"
+expect_rc "restore into target with hidden dotfile only rejected" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-dot-only"
+expect_err_grep "restore dotfile-only target not empty message" "not empty"
+expect_rc "restore into target with whitespace-only filename rejected" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-space-only"
+expect_err_grep "restore whitespace-only target not empty message" "not empty"
+expect_rc "restore rejected when default .tablespaces has LF-only filename" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-def-lf"
+expect_err_grep "default .tablespaces LF-only not empty message" "not empty"
+if [ -s "$FAKE_LOG" ]; then
+  bad "hidden/whitespace/LF-only default targets must not invoke pgbackrest"
+else
+  ok "hidden/whitespace/LF-only default targets must not invoke pgbackrest"
+fi
+
 # validNB-2: 테이블스페이스 매핑 경로 겹침·상대경로·비어 있지 않음·mode-0300·심볼릭 링크 우회 거부
 mkdir -p "$TMP/restore-clean" "$TMP/restore-nest/target"
 expect_rc "restore with relative --tablespace-map-all rejected" nz \

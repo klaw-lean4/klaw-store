@@ -78,10 +78,15 @@ require_empty_restore_dir() {
       || die "$label lacks owner rwx (0700) permissions (mode=$mode_oct): $raw"
     [ -r "$real" ] && [ -w "$real" ] && [ -x "$real" ] \
       || die "$label must be readable, writable, and searchable (rwx): $raw"
-    local entries
-    entries="$(ls -A -- "$real")" \
+    # 디렉터리 항목을 문자열로 만들지 않는다: command substitution 이 끝의 개행을
+    # 모두 제거하므로 `ls -A` 출력 문자열화는 LF-only 파일명만 있는 비어 있지 않은
+    # 디렉터리를 빈 것으로 오판한다. find 로 첫 항목 존재를 직접 검사하고(출력에는
+    # 항상 정규화된 디렉터리 경로 접두부가 붙으므로 항목이 있으면 비어 있지 않다),
+    # 열람 실패는 0이 아닌 종료코드로 전파해 fail-closed 로 거부한다.
+    local first_entry
+    first_entry="$(find "$real" -mindepth 1 -maxdepth 1 -print -quit)" \
       || die "cannot list $label directory: $raw"
-    [ -z "$entries" ] || die "$label is not empty: $raw"
+    [ -z "$first_entry" ] || die "$label is not empty: $raw"
   else
     local anc anc_mode
     anc="$(nearest_existing "$real")"
