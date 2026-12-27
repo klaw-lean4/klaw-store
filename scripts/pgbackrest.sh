@@ -61,6 +61,40 @@ path_is_within() {
   return 1
 }
 
+# 두 정규화 절대 경로가 같거나 어느 한쪽이 다른 쪽을 포함하면 0.
+paths_overlap() {
+  path_is_within "$1" "$2" || path_is_within "$2" "$1"
+}
+
+# 복원 대상(데이터·테이블스페이스) 디렉터리가 비어 있고 rwx 가능한지 fail-closed 검증한다.
+require_empty_restore_dir() {
+  local raw="$1" real="$2" label="$3"
+  [ "$real" != "/" ] || die "$label must not be /: $raw"
+  if [ -e "$real" ] || [ -L "$real" ]; then
+    [ -d "$real" ] || die "$label exists and is not a directory: $raw"
+    local mode_oct
+    mode_oct="$(stat -c '%a' -- "$real")" || die "cannot stat $label: $raw"
+    [ $(( 0$mode_oct & 0700 )) -eq $(( 0700 )) ] \
+      || die "$label lacks owner rwx (0700) permissions (mode=$mode_oct): $raw"
+    [ -r "$real" ] && [ -w "$real" ] && [ -x "$real" ] \
+      || die "$label must be readable, writable, and searchable (rwx): $raw"
+    local entries
+    entries="$(ls -A -- "$real")" \
+      || die "cannot list $label directory: $raw"
+    [ -z "$entries" ] || die "$label is not empty: $raw"
+  else
+    local anc anc_mode
+    anc="$(nearest_existing "$real")"
+    [ -d "$anc" ] || die "$label ancestor is not a directory: $anc"
+    anc_mode="$(stat -c '%a' -- "$anc")" || die "cannot stat $label ancestor: $anc"
+    if [ "$(stat -c '%u' -- "$anc")" = "$(id -u)" ] && [ $(( 0$anc_mode & 0300 )) -ne $(( 0300 )) ]; then
+      die "$label parent directory is not writable and searchable (mode=$anc_mode): $anc"
+    fi
+    [ -w "$anc" ] && [ -x "$anc" ] \
+      || die "$label parent directory is not writable and searchable: $anc"
+  fi
+}
+
 require_env() {
   [ -n "${KLAW_PGDATA:-}" ] || die "KLAW_PGDATA is required"
   [ -n "${KLAW_BACKUP_REPO:-}" ] || die "KLAW_BACKUP_REPO is required"
@@ -187,31 +221,62 @@ cmd_info() {
 
 cmd_restore() {
   require_env
-  local target=""
+  local target="" tablespace_target=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --target) target="${2:-}"; shift 2 ;;
+      --target)
+        [ $# -ge 2 ] || die "missing value for --target"
+        target="${2:-}"
+        shift 2
+        ;;
+      --tablespace-map-all)
+        [ $# -ge 2 ] || die "missing value for --tablespace-map-all"
+        tablespace_target="${2:-}"
+        shift 2
+        ;;
       *) die "unknown restore argument: $1" ;;
     esac
   done
-  [ -n "$target" ] || die "usage: pgbackrest.sh restore --target <empty-dir>"
+  [ -n "$target" ] || die "usage: pgbackrest.sh restore --target <empty-dir> [--tablespace-map-all <empty-dir>]"
   case "$target" in /*) ;; *) die "restore target must be an absolute path" ;; esac
+  if [ -n "$tablespace_target" ]; then
+    case "$tablespace_target" in /*) ;; *) die "restore tablespace target must be an absolute path" ;; esac
+  fi
   [ "${KLAW_BACKUP_CONFIRM_RESTORE:-0}" = 1 ] \
     || die "restore refused: set KLAW_BACKUP_CONFIRM_RESTORE=1 after confirming the target"
-  # 복원 대상은 정규화한 뒤 운영 PGDATA·백업 저장소와 같거나 그 안이면 거부한다.
-  local target_real
+  # 복원 대상과 테이블스페이스 매핑 경로는 정규화한 뒤 운영 PGDATA·백업 저장소와
+  # 겹치거나(상·하위 포함) 서로 겹치면 거부하고, 읽기 불가능·비어 있지 않은 경로도 fail-closed 거부한다.
+  local target_real tblspc_raw tblspc_real
   target_real="$(canonical_path "$target")" || die "cannot resolve restore target: $target"
-  if path_is_within "$target_real" "$PGDATA_REAL"; then
-    die "restore target must not be the live PGDATA or inside it: $target"
+  [ "$target_real" != "/" ] || die "restore target must not be /: $target"
+  if [ -n "$tablespace_target" ]; then
+    tblspc_raw="$tablespace_target"
+  else
+    tblspc_raw="${target_real}.tablespaces"
   fi
-  if path_is_within "$target_real" "$REPO_REAL"; then
-    die "restore target must not be the backup repo or inside it: $target"
+  tblspc_real="$(canonical_path "$tblspc_raw")" || die "cannot resolve restore tablespace target: $tblspc_raw"
+  if paths_overlap "$target_real" "$PGDATA_REAL"; then
+    die "restore target must not overlap live PGDATA: $target"
   fi
-  if [ -d "$target_real" ] && [ -n "$(ls -A "$target_real")" ]; then
-    die "restore target is not empty: $target"
+  if paths_overlap "$target_real" "$REPO_REAL"; then
+    die "restore target must not overlap backup repo: $target"
   fi
-  run --stanza="$STANZA" --config="$CONFIG" --pg1-path="$target_real" restore
-  echo "restore finished into $target_real; verify with: klaw-db backup-verify --live-dsn <LIVE_DSN> --restored-dsn <RESTORED_DSN>"
+  if paths_overlap "$tblspc_real" "$PGDATA_REAL"; then
+    die "restore tablespace target must not overlap live PGDATA: $tblspc_raw"
+  fi
+  if paths_overlap "$tblspc_real" "$REPO_REAL"; then
+    die "restore tablespace target must not overlap backup repo: $tblspc_raw"
+  fi
+  if paths_overlap "$tblspc_real" "$target_real"; then
+    die "restore tablespace target must not overlap restore target: $tblspc_raw"
+  fi
+  require_empty_restore_dir "$target" "$target_real" "restore target"
+  require_empty_restore_dir "$tblspc_raw" "$tblspc_real" "restore tablespace target"
+  run --stanza="$STANZA" --config="$CONFIG" \
+    --pg1-path="$target_real" \
+    --tablespace-map-all="$tblspc_real" \
+    restore
+  echo "restore finished into $target_real (tablespaces -> $tblspc_real); verify with: klaw-db backup-verify --live-dsn <LIVE_DSN> --restored-dsn <RESTORED_DSN>"
 }
 
 cmd_rpo() {
@@ -267,7 +332,7 @@ usage: pgbackrest.sh <command>
   backup <full|diff|incr>
   check                  stanza·아카이브 상태 점검
   info                   pgbackrest info (JSON)
-  restore --target <dir> 빈 디렉터리로 복원 (KLAW_BACKUP_CONFIRM_RESTORE=1 필요)
+  restore --target <dir> [--tablespace-map-all <dir>] 빈 디렉터리로 복원 (KLAW_BACKUP_CONFIRM_RESTORE=1 필요)
   rpo                    최신 백업 기준 RPO 측정, 상한 초과 시 실패
 EOF
   exit 2

@@ -200,6 +200,77 @@ expect_rc "restore without confirm rejected" nz \
 expect_rc "restore with confirm to empty target" 0 \
   env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-target"
 expect_grep "restore argv target" "--pg1-path=$TMP/restore-target" "$FAKE_LOG"
+expect_grep "restore argv default tablespace-map-all" "--tablespace-map-all=$TMP/restore-target.tablespaces" "$FAKE_LOG"
+
+# --- 양성/음성: 명시적 --tablespace-map-all 및 격리·권한 fail-closed 검증 ---
+mkdir -p "$TMP/restore-ts-ok" "$TMP/tblspc-ok"
+: > "$FAKE_LOG"
+expect_rc "restore with explicit --tablespace-map-all succeeds" 0 \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore \
+    --target "$TMP/restore-ts-ok" --tablespace-map-all "$TMP/tblspc-ok"
+expect_grep "restore argv explicit tablespace-map-all" "--tablespace-map-all=$TMP/tblspc-ok" "$FAKE_LOG"
+
+# validNB-1: 읽을 수 없는(mode 0300/0000) 또는 쓰기 불가(0500) 비어 있지 않은/빈 복원 대상은 fail-closed 거부
+mkdir -p "$TMP/restore-0300" "$TMP/restore-0000" "$TMP/restore-0500"
+touch "$TMP/restore-0300/nonempty_item"
+chmod 0300 "$TMP/restore-0300"
+chmod 0000 "$TMP/restore-0000"
+chmod 0500 "$TMP/restore-0500"
+: > "$FAKE_LOG"
+expect_rc "restore into unreadable mode-0300 non-empty target rejected fail-closed" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-0300"
+expect_err_grep "restore mode-0300 error message" "rwx"
+expect_rc "restore into mode-0000 empty target rejected fail-closed" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-0000"
+expect_rc "restore into unwritable mode-0500 empty target rejected fail-closed" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-0500"
+if [ -s "$FAKE_LOG" ]; then
+  bad "unreadable/unwritable restore targets must not invoke pgbackrest"
+else
+  ok "unreadable/unwritable restore targets must not invoke pgbackrest"
+fi
+chmod 0700 "$TMP/restore-0300" "$TMP/restore-0000" "$TMP/restore-0500"
+
+touch "$TMP/restore-regular-file"
+expect_rc "restore onto regular file target rejected" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-regular-file"
+expect_err_grep "restore regular file message" "not a directory"
+
+# validNB-2: 테이블스페이스 매핑 경로 겹침·상대경로·비어 있지 않음·mode-0300·심볼릭 링크 우회 거부
+mkdir -p "$TMP/restore-clean" "$TMP/restore-nest/target"
+expect_rc "restore with relative --tablespace-map-all rejected" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore \
+    --target "$TMP/restore-clean" --tablespace-map-all "rel/tblspc"
+expect_rc "restore with --tablespace-map-all inside live PGDATA rejected" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore \
+    --target "$TMP/restore-clean" --tablespace-map-all "$TMP/pgdata/tblspc"
+expect_err_grep "tablespace inside PGDATA message" "PGDATA"
+expect_rc "restore with --tablespace-map-all inside backup repo rejected" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore \
+    --target "$TMP/restore-clean" --tablespace-map-all "$TMP/repo/tblspc"
+expect_err_grep "tablespace inside backup repo message" "backup repo"
+expect_rc "restore with --tablespace-map-all inside restore target rejected" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore \
+    --target "$TMP/restore-clean" --tablespace-map-all "$TMP/restore-clean/tblspc"
+expect_err_grep "tablespace inside restore target message" "overlap restore target"
+expect_rc "restore with --tablespace-map-all containing restore target rejected" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore \
+    --target "$TMP/restore-nest/target" --tablespace-map-all "$TMP/restore-nest"
+expect_err_grep "tablespace containing restore target message" "overlap restore target"
+
+# 기본 <target>.tablespaces 가 심볼릭 링크로 PGDATA를 가리키거나 비어 있지 않거나 0300이면 거부
+mkdir -p "$TMP/restore-def-guard"
+ln -s "$TMP/pgdata" "$TMP/restore-def-guard.tablespaces"
+expect_rc "restore rejected when default .tablespaces symlinks to live PGDATA" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-def-guard"
+expect_err_grep "default .tablespaces symlink PGDATA message" "PGDATA"
+rm -f "$TMP/restore-def-guard.tablespaces"
+mkdir -p "$TMP/restore-def-guard.tablespaces"
+touch "$TMP/restore-def-guard.tablespaces/existing"
+chmod 0300 "$TMP/restore-def-guard.tablespaces"
+expect_rc "restore rejected when default .tablespaces is mode-0300 non-empty" nz \
+  env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-def-guard"
+chmod 0700 "$TMP/restore-def-guard.tablespaces"
 touch "$TMP/restore-target/PG_VERSION"
 expect_rc "restore into non-empty target rejected" nz \
   env KLAW_BACKUP_CONFIRM_RESTORE=1 bash "$SCRIPT" restore --target "$TMP/restore-target"
