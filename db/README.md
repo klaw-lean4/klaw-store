@@ -21,6 +21,8 @@ Rust 워크스페이스의 `crates/klaw-db`(`klaw-db` 바이너리의 하위 명
 | `db/es_index_template.json` | Elasticsearch 8.x + nori 색인 설정·매핑 (`dynamic: strict`, `dot_fold`, `decompound_mode: mixed`, `date_range`, keyword `ignore_above: 512`) |
 | `db/ES.md` | ES 색인·사전 운영 절차: 재색인·증분 동기화·사전 동기화·별칭 롤백과 완료 기준 (#43) |
 | `db/pgbackrest.conf.tmpl` | pgBackRest 백업 설정 템플릿 (`--data-checksums`, `lz4`, 전체 백업 2벌 보존) |
+| `db/BACKUP.md` | pgBackRest 백업·복원 절차, RPO 상한(1시간)과 측정, 저장소 분리 원칙 (#44) |
+| `scripts/pgbackrest.sh` | stanza 생성·백업·복원·RPO 측정 운영 스크립트 (dry-run, 실패 전파) |
 
 | `klaw-db` 하위 명령 | 역할 |
 |---|---|
