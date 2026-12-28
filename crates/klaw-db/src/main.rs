@@ -69,9 +69,17 @@ fn main() -> ExitCode {
         "es-sync" => es_sync::run(rest),
         "es-userdict" => es_userdict::run(rest),
         "backup-verify" => backup_verify::run(rest),
-        "-h" | "--help" => {
+        "-h" | "--help" if rest.is_empty() => {
             usage();
             0
+        }
+        "-h" | "--help" => {
+            eprintln!(
+                "klaw-db: 도움말 옵션 뒤에 여분 인자가 있습니다: {}",
+                rest.join(" ")
+            );
+            usage();
+            2
         }
         other => {
             eprintln!("알 수 없는 명령: {other}");
@@ -79,5 +87,27 @@ fn main() -> ExitCode {
             2
         }
     };
-    ExitCode::from(code as u8)
+    exit_code_from_i32(code)
+}
+
+pub(crate) fn exit_code_from_i32(code: i32) -> ExitCode {
+    if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        let byte = u8::try_from(code).ok().filter(|&v| v != 0).unwrap_or(1);
+        ExitCode::from(byte)
+    }
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::*;
+
+    #[test]
+    fn exit_code_never_truncates_nonzero_multiples_of_256_to_zero() {
+        assert_eq!(exit_code_from_i32(0), ExitCode::SUCCESS);
+        assert_eq!(exit_code_from_i32(2), ExitCode::from(2));
+        assert_ne!(exit_code_from_i32(256), ExitCode::SUCCESS);
+        assert_ne!(exit_code_from_i32(-256), ExitCode::SUCCESS);
+    }
 }

@@ -1,18 +1,26 @@
 [package]
 name = "klaw-db-load"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.100"
+publish = false
+license.workspace = true
+repository.workspace = true
 description = "Klaw Plane 2 PostgreSQL 17+ streaming COPY BINARY & SQL loader + REPEATABLE READ ES sync (#388 Part 5, #366)"
+autobins = false
+
+[lib]
+name = "klaw_db_load"
+path = "src/lib.rs"
 
 [[bin]]
 name = "klaw-db-load"
 path = "src/main.rs"
 
 [dependencies]
-klaw-store = { path = "../klaw-store" }
-klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.1" }
-roxmltree = "0.20"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.10"
+klaw-store.workspace = true
+klaw-xml.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

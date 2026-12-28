@@ -687,6 +687,10 @@ fn normalize_finding_kind(raw: &str) -> String {
         | "duplicateArticle" | "addendumDangling" | "addendumDateClash" | "paraJump"
         | "itemJump" | "delegationUnreceived" | "citeOrder" | "invalidDate" | "repeatedWord"
         | "junyongCycle" | "unconstitutionalAmendedAfter" | "unconstitutionalInForce"
+        // klaw-verify 교차 검증 방출 kind: 대법원 위임입법 무효 판시(--prec)·
+        // 유권해석↔현행 행정규칙 충돌(--expc, 해석일자 미상 포함).
+        | "ultraViresInForce" | "ultraViresAmendedAfter"
+        | "expcConflictInForce" | "expcConflictAmendedAfter" | "expcConflictDateUnknown"
         | "provisionExpired" | "effectiveDate" => raw.to_string(),
         other if other.contains("Deleg") || other.contains("deleg") => "deleg".into(),
         other if other.contains("cap") || other.contains("Cap") => "cap".into(),
@@ -4587,6 +4591,32 @@ impl ServeState {
         Ok(CaseListResponse { total, items })
     }
 
+    fn case_section_title(jo: i32) -> &'static str {
+        match jo / 100_000 {
+            1 => "주문",
+            2 => "판결요지",
+            3 => "결정요지",
+            4 => "재결요지",
+            5 => "회답",
+            6 => "별표",
+            7 => "서식",
+            8 => "부록",
+            9 => "구조문",
+            10 => "신조문",
+            11 => "삼단비교",
+            12 => "위임정보",
+            13 => "관련법령",
+            14 => "체계도",
+            15 => "용어정의",
+            16 => "용어연계",
+            17 => "목록",
+            18 => "판시사항",
+            19 => "이유",
+            20 => "전문",
+            _ => "본문",
+        }
+    }
+
     /// 판례 상세(#922). 메타데이터·본문 절·인용 법령(그래프 간선)·발견·법령 정합성 감사를 모은다.
     pub fn case_detail(&self, raw_id: &str) -> Result<Option<CaseDetail>, String> {
         let lid = self.resolve_plane1_law_id(raw_id)?;
@@ -4606,16 +4636,9 @@ impl ServeState {
             node.name.strip_prefix("판례 ").unwrap_or("").to_string()
         });
 
-        // 본문 절: 조문 코드 상위 자리가 절 종류다(주문 1·판결요지 2·결정요지 3·재결요지 4·회답 5).
+        // 본문 절: 조문 코드 상위 자리가 절 종류다(주문 1..=전문 20, klaw-xml kdocs::sec_name_of 동기화).
         fn sec_title(jo: i32) -> String {
-            match jo / 100_000 {
-                1 => "주문".into(),
-                2 => "판결요지".into(),
-                3 => "결정요지".into(),
-                4 => "재결요지".into(),
-                5 => "회답".into(),
-                _ => "본문".into(),
-            }
+            ServeState::case_section_title(jo).into()
         }
         let mut sections: Vec<CaseSection> = Vec::new();
         if let Some(articles) = self.plane1_articles(node.law_id)? {
@@ -7878,6 +7901,167 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn m2s1_case_section_titles_sync_1_to_18_and_fallback() {
+        for (k, expected) in [
+            (1, "주문"),
+            (2, "판결요지"),
+            (3, "결정요지"),
+            (4, "재결요지"),
+            (5, "회답"),
+            (6, "별표"),
+            (7, "서식"),
+            (8, "부록"),
+            (9, "구조문"),
+            (10, "신조문"),
+            (11, "삼단비교"),
+            (12, "위임정보"),
+            (13, "관련법령"),
+            (14, "체계도"),
+            (15, "용어정의"),
+            (16, "용어연계"),
+            (17, "목록"),
+            (18, "판시사항"),
+            (19, "이유"),
+            (20, "전문"),
+        ] {
+            let base = k * 100_000;
+            assert_eq!(ServeState::case_section_title(base), expected);
+            assert_eq!(ServeState::case_section_title(base + 1), expected);
+            assert_eq!(ServeState::case_section_title(base + 99_999), expected);
+        }
+        // 음성 대조(INV-10): 일반 조문(0..=99_999), 미매핑 상위 섹션(>=21), 음수 조 코드는 "본문"으로 폴백한다.
+        for jo in [
+            0,
+            1,
+            99_999,
+            2_100_000,
+            2_100_001,
+            2_199_999,
+            9_900_000,
+            19_000_000,
+            i32::MAX,
+            -1,
+            -99_999,
+            -100_000,
+            -1_900_000,
+            -2_000_000,
+            i32::MIN,
+        ] {
+            assert_eq!(ServeState::case_section_title(jo), "본문", "jo={jo}");
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "klaw_serve_m2s1_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        let meta_body = root.join("prec/body");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::create_dir_all(&meta_body).unwrap();
+        fs::write(
+            build_out.join("state.json"),
+            json!({"sha256": {"PREC901": "aa", "PREC902": "bb"}}).to_string(),
+        )
+        .unwrap();
+        fs::write(build_out.join("refs.jsonl"), "").unwrap();
+        let shard_rows = [
+            json!({
+                "law": "PREC901", "law_name": "판례 2025다901", "art": 100_000_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 0, "mod": "DECL",
+                "subj": "법원", "act": "기각", "text": "상고를 기각한다."
+            }),
+            json!({
+                "law": "PREC901", "law_name": "판례 2025다901", "art": 200_000_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 1, "mod": "OBL",
+                "subj": "임대인", "act": "반환", "text": "임대인은 보증금을 반환하여야 한다."
+            }),
+            json!({
+                "law": "PREC901", "law_name": "판례 2025다901", "art": 1_800_000_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 2, "mod": "DECL",
+                "subj": "임대인", "act": "반환", "text": "임대차 종료 시 보증금 반환 의무에 관한 판시사항."
+            }),
+            json!({
+                "law": "PREC901", "law_name": "판례 2025다901", "art": 1_900_001_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 3, "mod": "DECL",
+                "subj": "법원", "act": "판단", "text": "상고이유 제1점을 본다."
+            }),
+            json!({
+                "law": "PREC901", "law_name": "판례 2025다901", "art": 1_900_002_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 4, "mod": "DECL",
+                "subj": "법원", "act": "인정", "text": "원심의 판단은 정당하다."
+            }),
+            json!({
+                "law": "PREC901", "law_name": "판례 2025다901", "art": 2_000_001_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 5, "mod": "DECL",
+                "subj": "대법관", "act": "판결", "text": "대법관 전원의 일치된 의견으로 주문과 같이 판결한다."
+            }),
+            json!({
+                "law": "PREC902", "law_name": "판례 2025다902", "art": 1_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 0, "mod": "DECL",
+                "subj": "갑", "act": "지급", "text": "일반 조문 코드 폴백 본문."
+            }),
+            json!({
+                "law": "PREC902", "law_name": "판례 2025다902", "art": 2_100_000_000i64,
+                "para": 1, "item": 0, "sent": 0, "idx": 1, "mod": "DECL",
+                "subj": "을", "act": "이행", "text": "미매핑 21번 섹션 폴백 본문."
+            }),
+        ];
+        let mut shard_jsonl = String::new();
+        for row in &shard_rows {
+            shard_jsonl.push_str(&row.to_string());
+            shard_jsonl.push('\n');
+        }
+        fs::write(build_out.join("shards/norm-00.jsonl"), shard_jsonl).unwrap();
+        fs::write(
+            meta_body.join("901.xml"),
+            "<PrecService><판례정보일련번호>901</판례정보일련번호><사건명>보증금반환</사건명><사건번호>2025다901</사건번호><선고일자>20250101</선고일자><법원명>대법원</법원명><판시사항>보증금 반환 의무</판시사항></PrecService>",
+        )
+        .unwrap();
+        fs::write(
+            meta_body.join("902.xml"),
+            "<PrecService><판례정보일련번호>902</판례정보일련번호><사건명>폴백대조</사건명><사건번호>2025다902</사건번호><선고일자>20250102</선고일자><법원명>대법원</법원명><판시사항>폴백 대조</판시사항></PrecService>",
+        )
+        .unwrap();
+        ingest_build_dir_with_case_meta(
+            &build_out,
+            &store_dir,
+            Some("2026-12-25"),
+            Some(&root.join("prec")),
+        )
+        .unwrap();
+        let st = ServeState::load(&store_dir, None, None).unwrap();
+        let detail = st.case_detail("PREC901").unwrap().unwrap();
+        let titles: Vec<&str> = detail.sections.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["주문", "판결요지", "판시사항", "이유", "전문"],
+            "인접 19(이유)와 20(전문)이 하나의 본문으로 합쳐지지 않고 분리되어야 함: {titles:?}"
+        );
+        assert!(!titles.contains(&"본문"), "1..=20 섹션이 본문으로 폴백되면 안 됨: {titles:?}");
+        assert_eq!(
+            detail.sections[3].text,
+            "상고이유 제1점을 본다.\n원심의 판단은 정당하다.",
+            "동일 섹션(19 이유) 내부 연속 조문은 하나로 병합되어야 함"
+        );
+        assert_eq!(
+            detail.sections[4].text,
+            "대법관 전원의 일치된 의견으로 주문과 같이 판결한다.",
+            "인접한 20(전문)은 19(이유)와 합쳐지지 않고 별도 섹션으로 분리되어야 함"
+        );
+
+        let detail_fb = st.case_detail("PREC902").unwrap().unwrap();
+        let titles_fb: Vec<&str> = detail_fb.sections.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles_fb, vec!["본문"], "일반 조문·미매핑 >=21 코드는 본문 폴백 유지: {titles_fb:?}");
+        assert_eq!(
+            detail_fb.sections[0].text,
+            "일반 조문 코드 폴백 본문.\n미매핑 21번 섹션 폴백 본문."
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
         fn build_fixture_store_and_plane2(root: &Path) -> (PathBuf, Plane2Snapshot) {
         let build_out = root.join("build_out");
         let store_dir = root.join("store");
@@ -9990,6 +10174,9 @@ mod tests {
             cases_file: None,
             cases_sha256: None,
             cases_count: 0,
+            law_slices_file: None,
+            law_slices_sha256: None,
+            ingest_src_hash: None,
             ingest_fingerprint: None,
         };
         for mode in [NormLoadMode::Lazy, NormLoadMode::Eager] {
@@ -10888,6 +11075,9 @@ mod tests {
             cases_file: None,
             cases_sha256: None,
             cases_count: 0,
+            law_slices_file: None,
+            law_slices_sha256: None,
+            ingest_src_hash: None,
             ingest_fingerprint: None,
         };
         let graph_bytes = synthetic_law_graph(4, 6, 0x5150, false).to_bytes();
@@ -12639,6 +12829,9 @@ done
             cases_file: None,
             cases_sha256: None,
             cases_count: 0,
+            law_slices_file: None,
+            law_slices_sha256: None,
+            ingest_src_hash: None,
             ingest_fingerprint: None,
         }
     }
@@ -14451,6 +14644,234 @@ done
         assert!(is_mechanical_signal_kind("delegationUnreceived"));
         assert!(!is_mechanical_signal_kind("danglingPara"));
         assert!(!is_mechanical_signal_kind("conflict"));
+    }
+
+    #[test]
+    fn m2s3c_normalize_finding_kind_preserves_ultra_vires_and_expc_conflict_kinds() {
+        // klaw-verify 교차 검증이 방출하는 kind(대법원 위임입법 무효 판시 계열·
+        // 유권해석↔현행 행정규칙 충돌 계열, 해석일자 미상 포함)이 fault 폴백으로 뭉개지지 않아야 한다.
+        let known = [
+            "ultraViresInForce",
+            "ultraViresAmendedAfter",
+            "expcConflictInForce",
+            "expcConflictAmendedAfter",
+            "expcConflictDateUnknown",
+        ];
+        for k in known {
+            assert_eq!(normalize_finding_kind(k), k, "normalize_finding_kind({k})");
+        }
+        // 음성 대조: 대소문자 드리프트·미지 kind 는 기존 fault 폴백을 유지한다.
+        assert_eq!(normalize_finding_kind("ultraviresInForce"), "fault");
+        assert_eq!(normalize_finding_kind("expcConflictInforce"), "fault");
+        assert_eq!(normalize_finding_kind("ultraViresInForcex"), "fault");
+        assert_eq!(normalize_finding_kind("unknownKind"), "fault");
+        // 기존 위헌 결정 계열 보존과 기계 신호 분리는 그대로다.
+        assert_eq!(
+            normalize_finding_kind("unconstitutionalInForce"),
+            "unconstitutionalInForce"
+        );
+        assert_eq!(
+            normalize_finding_kind("unconstitutionalAmendedAfter"),
+            "unconstitutionalAmendedAfter"
+        );
+        for k in known {
+            assert!(!is_mechanical_signal_kind(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn m2s3c_findings_preserve_ultra_vires_and_expc_conflict_kinds_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_m2s3c_kinds_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (store_dir, _snap) = build_fixture_store_and_plane2(&dir);
+        let known = [
+            "ultraViresInForce",
+            "ultraViresAmendedAfter",
+            "expcConflictInForce",
+            "expcConflictAmendedAfter",
+            "expcConflictDateUnknown",
+        ];
+        let mut lines = String::new();
+        for k in known {
+            let row = serde_json::json!({
+                "law_a": "안전기본법",
+                "conflict_kind": k,
+                "grade": "M",
+                "lean_theorem": "",
+                "summary": format!("m2s3c {k}"),
+                "art_a": "제2조"
+            });
+            lines.push_str(&format!("{row}\n"));
+        }
+        // 음성 대조: 미지 kind 는 fault 폴백으로 남는다.
+        let unknown = serde_json::json!({
+            "law_a": "안전기본법",
+            "conflict_kind": "ultraviresInForce",
+            "grade": "M",
+            "lean_theorem": "",
+            "summary": "m2s3c unknown",
+            "art_a": "제2조"
+        });
+        lines.push_str(&format!("{unknown}\n"));
+        fs::write(store_dir.join("structural_findings.jsonl"), lines).unwrap();
+
+        let state = ServeState::load(&store_dir, None, None).unwrap();
+        let resp = handle_request(&state, "GET", "/v1/findings?law_id=law:001");
+        assert_eq!(resp.status, 200);
+        let items: Vec<VerifyFinding> = serde_json::from_slice(&resp.body).unwrap();
+        for k in known {
+            assert!(
+                items.iter().any(|f| f.finding_kind == k),
+                "{k} 보존 실패: {:?}",
+                items.iter().map(|f| f.finding_kind.as_str()).collect::<Vec<_>>()
+            );
+        }
+        assert!(items.iter().any(|f| f.finding_kind == "fault"));
+        assert!(!items
+            .iter()
+            .any(|f| f.finding_kind == "ultraviresInForce"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m2s3c_faults_jsonl_ingest_raw_conflicts_preserves_ultra_vires_and_expc_conflict_kinds() {
+        // 주경로(faults.jsonl -> ingest_build_dir -> manifest.conflicts_file -> raw_conflicts ->
+        // ServeState::load -> GET /v1/findings)에서 보조 structural_findings.jsonl 없이도
+        // 5종 교차 검증 finding_kind 가 그대로 보존되고, 중복 증인은 merged_count 로 병합되며,
+        // 대소문자 드리프트·미지 kind 는 fault 폴백으로 남는지 직접 단언한다 (INV-10, M51_8).
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_m2s3c_primary_faults_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (_aux_store, _snap) = build_fixture_store_and_plane2(&dir);
+        let build_out = dir.join("build_out");
+        let store_primary = dir.join("store_primary");
+
+        let known = [
+            "ultraViresInForce",
+            "ultraViresAmendedAfter",
+            "expcConflictInForce",
+            "expcConflictAmendedAfter",
+            "expcConflictDateUnknown",
+        ];
+        let mut fault_lines = String::new();
+        for (i, k) in known.iter().enumerate() {
+            let law_ref = if i % 2 == 0 { "001" } else { "law:001" };
+            let row = serde_json::json!({
+                "kind": k,
+                "grade": "M",
+                "law": law_ref,
+                "dst": "002",
+                "art": 2000,
+                "msg": format!("m2s3c primary {k}"),
+                "lean": ""
+            });
+            fault_lines.push_str(&format!("{row}\n"));
+        }
+        // 동일 표시 행 중복 증인 -> dedup_findings merged_count == 2 병합 확인
+        let dup_witness = serde_json::json!({
+            "kind": "ultraViresInForce",
+            "grade": "M",
+            "law": "law:001",
+            "dst": "law:002",
+            "art": 2000,
+            "msg": "m2s3c primary ultraViresInForce",
+            "lean": "KLawC.Checks.Prec.uv_1"
+        });
+        fault_lines.push_str(&format!("{dup_witness}\n"));
+        // 음성 대조: 대소문자 드리프트·미지 kind 는 fault 폴백으로 정규화된다.
+        for bad in ["ultraviresInForce", "unknownPrimaryFaultKind"] {
+            let neg = serde_json::json!({
+                "kind": bad,
+                "grade": "M",
+                "law": "001",
+                "dst": "",
+                "art": 2000,
+                "msg": format!("m2s3c primary neg {bad}"),
+                "lean": ""
+            });
+            fault_lines.push_str(&format!("{neg}\n"));
+        }
+        fs::write(build_out.join("faults.jsonl"), fault_lines).unwrap();
+        ingest_build_dir(&build_out, &store_primary, Some("2026-12-14")).unwrap();
+        assert!(
+            !store_primary.join("structural_findings.jsonl").exists(),
+            "주경로 단독 검증이므로 보조 structural_findings.jsonl 이 존재하면 안 됨"
+        );
+
+        let state = ServeState::load(&store_primary, None, None).unwrap();
+        let cf_name = state
+            .manifest
+            .conflicts_file
+            .as_deref()
+            .expect("manifest.conflicts_file must be populated by ingest_build_dir");
+        let raw_ingested: Vec<StoredConflict> =
+            load_jsonl_vec(&store_primary.join(cf_name)).unwrap();
+        for k in known {
+            assert!(
+                raw_ingested.iter().any(|c| c.conflict_kind == k),
+                "ingest_build_dir raw_conflicts 에 {k} 누락"
+            );
+        }
+
+        let resp = handle_request(&state, "GET", "/v1/findings?law_id=law:001");
+        assert_eq!(resp.status, 200);
+        let items: Vec<VerifyFinding> = serde_json::from_slice(&resp.body).unwrap();
+        for k in known {
+            let hit = items
+                .iter()
+                .find(|f| f.finding_kind == k)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "주경로 {k} 보존 실패: {:?}",
+                        items.iter().map(|f| f.finding_kind.as_str()).collect::<Vec<_>>()
+                    )
+                });
+            assert_eq!(hit.law_id, "law:001");
+            assert_eq!(hit.peer_law_id.as_deref(), Some("law:002"));
+            assert_eq!(hit.art_a, "제2조");
+            let expected_merged = if k == "ultraViresInForce" { 2 } else { 1 };
+            assert_eq!(hit.merged_count, expected_merged, "{k} merged_count");
+        }
+        // 기존 conflicts.jsonl 항목과 음성 대조 fault 폴백 공존 확인
+        assert!(items.iter().any(|f| f.finding_kind == "conflict"));
+        assert_eq!(
+            items.iter().filter(|f| f.finding_kind == "fault").count(),
+            2,
+            "음성 대조 2건은 각각 fault 로 정규화되어야 함"
+        );
+        assert!(!items.iter().any(|f| f.finding_kind == "ultraviresInForce"));
+        assert!(!items
+            .iter()
+            .any(|f| f.finding_kind == "unknownPrimaryFaultKind"));
+
+        // 기계 신호 전용 필터(signal=only)에는 5종 실질 결함이 섞이지 않아야 한다.
+        let sig_resp = handle_request(&state, "GET", "/v1/findings?law_id=law:001&signal=only");
+        assert_eq!(sig_resp.status, 200);
+        let sig_items: Vec<VerifyFinding> = serde_json::from_slice(&sig_resp.body).unwrap();
+        for k in known {
+            assert!(
+                !sig_items.iter().any(|f| f.finding_kind == k),
+                "signal=only 에 실질 결함 {k} 가 노출되면 안 됨"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

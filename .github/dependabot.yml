@@ -1,0 +1,27 @@
+version: 2
+# 의존성·액션 갱신을 주간 단위로 알린다 (klaw-lean4#1001, #29).
+# 자동 병합하지 않으며 사람이 직접 검토·병합한다. 갱신 PR 은 고정 파일(Cargo.lock · 액션 40자 SHA)을 함께 바꾼다.
+# 대상 브랜치는 develop 고정: main 은 develop -> main 릴리스 승격 전용이다.
+# sha2·md-5 는 RustCrypto digest 세대가 같아야 하므로 rustcrypto-digest 그룹으로 묶는다.
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    target-branch: "develop"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      rustcrypto-digest:
+        patterns:
+          - "sha2"
+          - "md-5"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "develop"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci(deps)"

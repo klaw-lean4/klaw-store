@@ -109,6 +109,12 @@ pub fn manifest_artifacts(m: &StoreManifest) -> Result<Vec<ManifestArtifact>, St
         &m.abbreviations_sha256,
     )?;
     add_optional_pair(&mut out, "cases", &m.cases_file, &m.cases_sha256)?;
+    add_optional_pair(
+        &mut out,
+        "law_slices",
+        &m.law_slices_file,
+        &m.law_slices_sha256,
+    )?;
     Ok(out)
 }
 
@@ -169,23 +175,21 @@ fn unix_now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(unix)]
 fn stat_fields(meta: &fs::Metadata) -> (u64, u64, i64, i64) {
-    use std::os::unix::fs::MetadataExt;
-    let mtime_ns = meta
-        .mtime()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(meta.mtime_nsec() as i64);
-    let ctime_ns = meta
-        .ctime()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(meta.ctime_nsec() as i64);
-    (meta.dev(), meta.ino(), mtime_ns, ctime_ns)
+    crate::ingest::file_stat_id(meta)
 }
 
-#[cfg(not(unix))]
-fn stat_fields(_meta: &fs::Metadata) -> (u64, u64, i64, i64) {
-    (0, 0, 0, 0)
+fn compute_full_file_sha256(path: &Path, expected_size: u64) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (n, digest) =
+        crate::sha256_reader_streaming(&mut f).map_err(|e| format!("{}: {e}", path.display()))?;
+    if n != expected_size {
+        return Err(format!(
+            "{} 크기가 전체 해싱 중 달라졌습니다: 지문 {expected_size} != 실제 {n}",
+            path.display()
+        ));
+    }
+    Ok(crate::sha256_digest_to_hex(&digest))
 }
 
 /// 파일 크기로부터 표본 블록 위치 `(offset, len)` 를 결정적으로 고른다.
@@ -450,6 +454,15 @@ pub fn check_seal(
         }
         if sample_sha256 != a.sample_sha256 {
             return Err(format!("{} 표본 해시가 지문과 다릅니다", a.file));
+        }
+        if !crate::ingest::stat_has_unforgeable_ctime() {
+            let full_sha = compute_full_file_sha256(&p, a.size)?;
+            if !full_sha.eq_ignore_ascii_case(&a.sha256) {
+                return Err(format!(
+                    "{} 전체 바이트 해시가 지문과 다릅니다: 지문 {} != 실제 {full_sha}",
+                    a.file, a.sha256
+                ));
+            }
         }
     }
     Ok(())
