@@ -83,43 +83,269 @@ fn extract_date_from_name(name: &str) -> Result<Option<NaiveDate>, String> {
     }
 }
 
+fn is_known_raw_kind_dir(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "law"
+            | "eflaw"
+            | "eflaw_history"
+            | "eflaw_current"
+            | "eflaw_upcoming"
+            | "ls"
+            | "admrul"
+            | "ordin"
+            | "school"
+            | "public"
+            | "pi"
+            | "prec"
+            | "detc"
+            | "expc"
+            | "decc"
+            | "trty"
+            | "lstrm"
+            | "lstrm_rlt"
+            | "dlytrm"
+            | "cgm_expc"
+            | "moleg_expc"
+            | "ppc"
+            | "ftc"
+            | "acr"
+            | "fsc"
+            | "nlrc"
+            | "kcc"
+            | "nhrck"
+            | "eiac"
+            | "ecc"
+            | "sfc"
+            | "iaciac"
+    )
+}
+
+#[derive(Clone, Debug)]
+struct RawDirFrame {
+    real_path: PathBuf,
+    names: Vec<String>,
+}
+
+impl RawDirFrame {
+    fn push_name(&mut self, name: String) {
+        if !name.is_empty() && !self.names.contains(&name) {
+            self.names.push(name);
+        }
+    }
+
+    fn has_name(&self, pred: fn(&str) -> bool) -> bool {
+        self.names.iter().any(|n| pred(n))
+    }
+}
+
+fn walk_raw_path_frames(
+    raw_for_err: &Path,
+    step_path: &Path,
+    root_base: &mut PathBuf,
+    stack: &mut Vec<RawDirFrame>,
+    hops_left: &mut usize,
+) -> Result<(), (i32, String)> {
+    use std::path::Component;
+    for comp in step_path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                *root_base = PathBuf::from(p.as_os_str());
+                stack.clear();
+            }
+            Component::RootDir => {
+                if !root_base.has_root() {
+                    root_base.push(comp.as_os_str());
+                }
+                stack.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop();
+            }
+            Component::Normal(os) => {
+                let name_str = os.to_string_lossy().into_owned();
+                let _ = extract_date_from_name(&name_str).map_err(|e| (2, e))?;
+                let base = stack
+                    .last()
+                    .map(|f| f.real_path.clone())
+                    .unwrap_or_else(|| root_base.clone());
+                let entry = base.join(os);
+                let sym_md = fs::symlink_metadata(&entry).map_err(|e| {
+                    (
+                        1,
+                        format!("--raw 경로를 정규화할 수 없음: {}: {e}", raw_for_err.display()),
+                    )
+                })?;
+                if sym_md.file_type().is_symlink() {
+                    if *hops_left == 0 {
+                        return Err((
+                            1,
+                            format!(
+                                "--raw 심볼릭 링크 깊이 상한(64) 초과: {}",
+                                raw_for_err.display()
+                            ),
+                        ));
+                    }
+                    *hops_left -= 1;
+                    let target = fs::read_link(&entry).map_err(|e| {
+                        (
+                            1,
+                            format!("--raw 경로를 정규화할 수 없음: {}: {e}", raw_for_err.display()),
+                        )
+                    })?;
+                    walk_raw_path_frames(raw_for_err, &target, root_base, stack, hops_left)?;
+                    if let Some(top) = stack.last_mut() {
+                        top.push_name(name_str);
+                    }
+                } else {
+                    stack.push(RawDirFrame {
+                        real_path: entry,
+                        names: vec![name_str],
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_dates_from_names(names: &[String]) -> Result<Option<NaiveDate>, (i32, String)> {
+    let mut dates: Vec<NaiveDate> = Vec::new();
+    for name in names {
+        if let Some(d) = extract_date_from_name(name).map_err(|e| (2, e))? {
+            if !dates.contains(&d) {
+                dates.push(d);
+            }
+        }
+    }
+    match dates.len() {
+        0 => Ok(None),
+        1 => Ok(Some(dates[0])),
+        _ => Err((
+            2,
+            format!(
+                "--raw 이름·심볼릭 링크 체인의 날짜({})가 서로 달라 수집일을 정할 수 없음",
+                dates
+                    .iter()
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
+}
+
 /// `--raw` 경로에서 수집일을 도출한다 (klaw-lean4#929, #62).
 ///
-/// 어휘 경로 마지막 성분의 날짜와 정규화한 실제 디렉터리 이름의 날짜를 모두
-/// 본다. `--raw .`·`--raw snap/.`처럼 마지막 성분이 없거나 날짜가 없으면 실제
-/// 디렉터리 날짜를 쓰고, 날짜 없는 심볼릭 링크 이름도 대상 날짜를 찾는다.
-/// 스냅샷 디렉터리 안에서 `--raw .`로 실행해도 옛 스냅샷이 오늘 수집분으로
-/// 기록되지 않게 하기 위함이다. 날짜 있는 심볼릭 링크 이름이 실제 대상 날짜와
-/// 다르면 어느 쪽이 수집일인지 침묵으로 정하지 않고 종료 코드 2로 거부해
-/// `--date` 명시를 요구한다. 한 이름 안에 서로 다른 날짜 토큰이 여럿인 경우도
-/// 종료 코드 2, 경로 정규화 자체가 실패하면 종료 코드 1과 함께 오류를 돌린다.
+/// 어휘 경로 성분, 다중 홉 심볼릭 링크 체인(`fs::read_link`), 후행 `..` 해소 뒤의
+/// 대상 디렉터리 이름, 그리고 리프 하위 폴더(`--raw <snap>/<kind>/body`·`--raw <snap>/<kind>`)의
+/// 스냅샷 루트 프레임까지 함께 대조한다. 체인·스냅샷 프레임에 서로 다른 날짜가 둘 이상
+/// 나타나면 침묵으로 한쪽을 고르지 않고 종료 코드 2로 거부해 `--date` 명시를 요구한다.
+/// 한 이름 안에 서로 다른 날짜 토큰이 여럿인 경우도 종료 코드 2, 경로 정규화 자체가
+/// 실패하면 종료 코드 1과 함께 오류를 돌린다.
 fn derive_fetched_on_from_raw(raw: &Path) -> Result<Option<NaiveDate>, (i32, String)> {
-    let lexical = match raw.file_name() {
-        Some(name) => extract_date_from_name(&name.to_string_lossy()).map_err(|e| (2, e))?,
-        None => None,
-    };
+    use std::path::Component;
+
+    let mut lexical_norm: Vec<String> = Vec::new();
+    for comp in raw.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => lexical_norm.clear(),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical_norm.pop();
+            }
+            Component::Normal(os) => {
+                let s = os.to_string_lossy().into_owned();
+                let _ = extract_date_from_name(&s).map_err(|e| (2, e))?;
+                lexical_norm.push(s);
+            }
+        }
+    }
+
     let canon = fs::canonicalize(raw).map_err(|e| {
         (
             1,
             format!("--raw 경로를 정규화할 수 없음: {}: {e}", raw.display()),
         )
     })?;
-    let actual = match canon.file_name() {
-        Some(name) => extract_date_from_name(&name.to_string_lossy()).map_err(|e| (2, e))?,
-        None => None,
-    };
-    match (lexical, actual) {
-        (Some(a), Some(b)) if a != b => Err((
-            2,
-            format!(
-                "--raw 이름의 날짜 {}와 실제 디렉터리 날짜 {}가 서로 달라 수집일을 정할 수 없음",
-                a.format("%Y-%m-%d"),
-                b.format("%Y-%m-%d")
-            ),
-        )),
-        (Some(d), _) | (None, Some(d)) => Ok(Some(d)),
-        (None, None) => Ok(None),
+
+    let mut root_base = PathBuf::new();
+    let mut stack: Vec<RawDirFrame> = Vec::new();
+    let mut hops_left: usize = 64;
+    if !raw.is_absolute() {
+        let cwd = std::env::current_dir().map_err(|e| {
+            (
+                1,
+                format!("--raw 기준 작업 디렉터리를 확인할 수 없음: {}: {e}", raw.display()),
+            )
+        })?;
+        walk_raw_path_frames(raw, &cwd, &mut root_base, &mut stack, &mut hops_left)?;
     }
+    walk_raw_path_frames(raw, raw, &mut root_base, &mut stack, &mut hops_left)?;
+
+    if let Some(canon_name) = canon.file_name() {
+        let cname = canon_name.to_string_lossy().into_owned();
+        if let Some(top) = stack.last_mut() {
+            top.push_name(cname);
+        } else {
+            stack.push(RawDirFrame {
+                real_path: canon,
+                names: vec![cname],
+            });
+        }
+    }
+
+    let n = stack.len();
+    if n == 0 {
+        return Ok(None);
+    }
+
+    let mut target_names = stack[n - 1].names.clone();
+    if let Some(lex_last) = lexical_norm.last() {
+        if !target_names.contains(lex_last) {
+            target_names.push(lex_last.clone());
+        }
+    }
+    if let Some(d) = collect_dates_from_names(&target_names)? {
+        return Ok(Some(d));
+    }
+
+    let m = lexical_norm.len();
+    if stack[n - 1].has_name(|s| s.eq_ignore_ascii_case("body")) && n >= 2 {
+        let mut parent_names = stack[n - 2].names.clone();
+        if m >= 2
+            && lexical_norm[m - 1].eq_ignore_ascii_case("body")
+            && !parent_names.contains(&lexical_norm[m - 2])
+        {
+            parent_names.push(lexical_norm[m - 2].clone());
+        }
+        if let Some(d) = collect_dates_from_names(&parent_names)? {
+            return Ok(Some(d));
+        }
+        if n >= 3 && stack[n - 2].has_name(is_known_raw_kind_dir) {
+            let mut snap_names = stack[n - 3].names.clone();
+            if m >= 3
+                && lexical_norm[m - 1].eq_ignore_ascii_case("body")
+                && is_known_raw_kind_dir(&lexical_norm[m - 2])
+                && !snap_names.contains(&lexical_norm[m - 3])
+            {
+                snap_names.push(lexical_norm[m - 3].clone());
+            }
+            return collect_dates_from_names(&snap_names);
+        }
+    } else if stack[n - 1].has_name(is_known_raw_kind_dir) && n >= 2 {
+        let mut snap_names = stack[n - 2].names.clone();
+        if m >= 2
+            && is_known_raw_kind_dir(&lexical_norm[m - 1])
+            && !snap_names.contains(&lexical_norm[m - 2])
+        {
+            snap_names.push(lexical_norm[m - 2].clone());
+        }
+        return collect_dates_from_names(&snap_names);
+    }
+
+    Ok(None)
 }
 
 pub fn canonical_db_kind(kind: &str) -> Result<&'static str> {
@@ -3158,6 +3384,177 @@ mod tests {
         assert_eq!(rc, 0, "--date 명시 시 모호한 이름도 적재 가능해야 함");
         assert!(fs::read_to_string(&amb_out).unwrap().contains("'2026-01-02'::date"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inv10_issue_62_multihop_symlink_leaf_subdir_and_canon_err_code() {
+        let outer_root =
+            std::env::temp_dir().join(format!("klaw_db_62_nb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outer_root);
+        // 날짜가 섞인 상위 임시 폴더 아래에 날짜 없는 plain 폴더를 두어도 거짓 도출이 없어야 한다.
+        let tmp = outer_root.join("workspace-2026-12-29");
+        fs::create_dir_all(&tmp).unwrap();
+
+        let xml = "<법령><기본정보><법령ID>001234</법령ID><법령일련번호>100</법령일련번호><법령명_한글>시험법</법령명_한글><법종구분>법률</법종구분><시행일자>20250101</시행일자><공포일자>20241201</공포일자><공포번호>100</공포번호></기본정보><조문><조문단위><조문번호>1</조문번호><조문여부>조문</조문여부><조문내용>제1조(목적) 본문</조문내용></조문단위></조문></법령>";
+        let snap = tmp.join("snap-2025-03-04");
+        fs::create_dir_all(snap.join("law").join("body")).unwrap();
+        fs::create_dir_all(snap.join("sub")).unwrap();
+        fs::write(snap.join("law").join("body").join("100.xml"), xml).unwrap();
+
+        let plain = tmp.join("plain_dir");
+        fs::create_dir_all(plain.join("law").join("body")).unwrap();
+        fs::write(plain.join("law").join("body").join("100.xml"), xml).unwrap();
+        assert_eq!(
+            derive_fetched_on_from_raw(&plain).unwrap(),
+            None,
+            "상위 작업 폴더에 날짜가 있어도 날짜 없는 plain_dir 은 None 이어야 함"
+        );
+
+        // nb-3: 존재하지 않는 날짜 경로(P10a)는 canonicalize 오류 코드 1, 단일 성분 다중 날짜(P10b)는 코드 2.
+        let missing = tmp.join("missing-2025-03-04");
+        let missing_err = derive_fetched_on_from_raw(&missing).unwrap_err();
+        assert_eq!(missing_err.0, 1, "존재하지 않는 경로 정규화 실패는 코드 1: {missing_err:?}");
+
+        let missing_amb = tmp.join("missing-2025-03-04-2026-01-02");
+        let missing_amb_err = derive_fetched_on_from_raw(&missing_amb).unwrap_err();
+        assert_eq!(missing_amb_err.0, 2, "모호한 다중 날짜 성분은 코드 2: {missing_amb_err:?}");
+
+        // P04 & P05: 어휘 `..` 로 빠져나온 형제 스냅샷은 거짓 충돌 없이 최종 스냅샷 날짜를 도출한다.
+        let snap_other = tmp.join("snap-2026-01-02");
+        fs::create_dir_all(&snap_other).unwrap();
+        assert_eq!(
+            derive_fetched_on_from_raw(&snap_other.join("..").join("snap-2025-03-04")).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 3, 4)
+        );
+        assert_eq!(
+            derive_fetched_on_from_raw(&snap.join("sub").join("..")).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 3, 4)
+        );
+
+        // nb-2 (P07): 리프 하위 디렉터리(`--raw <snap>/law/body` 및 `--raw <snap>/law`) 직접 적재 시 스냅샷 날짜 보존.
+        let leaf_body = snap.join("law").join("body");
+        assert_eq!(
+            derive_fetched_on_from_raw(&leaf_body).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 3, 4)
+        );
+        assert_eq!(
+            derive_fetched_on_from_raw(&snap.join("law")).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 3, 4)
+        );
+        let leaf_sql = tmp.join("leaf_body.sql");
+        let rc = run(&[
+            "--raw".into(),
+            leaf_body.to_string_lossy().into_owned(),
+            "--kinds".into(),
+            "law".into(),
+            "--sql-out".into(),
+            leaf_sql.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 0);
+        assert!(
+            fs::read_to_string(&leaf_sql)
+                .unwrap()
+                .contains("'2025-03-04'::date"),
+            "리프 디렉터리 적재도 스냅샷 수집일 2025-03-04 를 보존해야 함"
+        );
+
+        #[cfg(unix)]
+        {
+            // nb-3 (P01 & P09): 날짜 있는 심볼릭 링크 -> 날짜 없는 실제 폴더(Some(d)), 깨진 날짜 링크(Err(1)).
+            let link_p01 = tmp.join("link-2025-03-04");
+            std::os::unix::fs::symlink(&plain, &link_p01).unwrap();
+            assert_eq!(
+                derive_fetched_on_from_raw(&link_p01).unwrap(),
+                NaiveDate::from_ymd_opt(2025, 3, 4)
+            );
+
+            let broken_p09 = tmp.join("broken-2025-03-04");
+            std::os::unix::fs::symlink(tmp.join("no_such_target"), &broken_p09).unwrap();
+            let broken_err = derive_fetched_on_from_raw(&broken_p09).unwrap_err();
+            assert_eq!(broken_err.0, 1, "깨진 심볼릭 링크는 종료 코드 1: {broken_err:?}");
+
+            // nb-1 (P02 & P03): 다중 홉 심볼릭 링크 체인 충돌(Err(2)) 및 중간 날짜 도출(Some(d)).
+            let mid = tmp.join("mid-2025-03-04");
+            std::os::unix::fs::symlink(&plain, &mid).unwrap();
+
+            let outer_conflict = tmp.join("outer-2026-01-02");
+            std::os::unix::fs::symlink(&mid, &outer_conflict).unwrap();
+            let p02_err = derive_fetched_on_from_raw(&outer_conflict).unwrap_err();
+            assert_eq!(p02_err.0, 2, "P02 다중 홉 날짜 충돌은 종료 코드 2: {p02_err:?}");
+            let p02_sql = tmp.join("p02.sql");
+            assert_eq!(
+                run(&[
+                    "--raw".into(),
+                    outer_conflict.to_string_lossy().into_owned(),
+                    "--kinds".into(),
+                    "law".into(),
+                    "--sql-out".into(),
+                    p02_sql.to_string_lossy().into_owned(),
+                ]),
+                2
+            );
+            assert!(!p02_sql.exists());
+
+            let outer_same = tmp.join("outer-20250304");
+            std::os::unix::fs::symlink(&mid, &outer_same).unwrap();
+            assert_eq!(
+                derive_fetched_on_from_raw(&outer_same).unwrap(),
+                NaiveDate::from_ymd_opt(2025, 3, 4)
+            );
+
+            let latest_p03 = tmp.join("latest");
+            std::os::unix::fs::symlink(&mid, &latest_p03).unwrap();
+            assert_eq!(
+                derive_fetched_on_from_raw(&latest_p03).unwrap(),
+                NaiveDate::from_ymd_opt(2025, 3, 4),
+                "P03 날짜 없는 외부 링크 -> 날짜 있는 중간 링크 -> plain 은 중간 날짜를 도출해야 함"
+            );
+
+            // nb-2 (P06c & P08): 충돌 심볼릭 링크 뒤 `sub/..` 및 `law/body` 우회 차단.
+            let conflict = tmp.join("conflict-2026-01-02");
+            std::os::unix::fs::symlink(&snap, &conflict).unwrap();
+
+            let p06c = conflict.join("sub").join("..");
+            let p06c_err = derive_fetched_on_from_raw(&p06c).unwrap_err();
+            assert_eq!(p06c_err.0, 2, "P06c 후행 `..` 우회는 종료 코드 2: {p06c_err:?}");
+
+            let p08 = conflict.join("law").join("body");
+            let p08_err = derive_fetched_on_from_raw(&p08).unwrap_err();
+            assert_eq!(p08_err.0, 2, "P08 리프 하위 경로 우회는 종료 코드 2: {p08_err:?}");
+            let p08_sql = tmp.join("p08.sql");
+            assert_eq!(
+                run(&[
+                    "--raw".into(),
+                    p08.to_string_lossy().into_owned(),
+                    "--kinds".into(),
+                    "law".into(),
+                    "--sql-out".into(),
+                    p08_sql.to_string_lossy().into_owned(),
+                ]),
+                2
+            );
+            assert!(!p08_sql.exists());
+
+            // 양성 대조: `--date` 명시 시 P08 리프 충돌 경로도 지정 날짜로 정상 적재.
+            assert_eq!(
+                run(&[
+                    "--raw".into(),
+                    p08.to_string_lossy().into_owned(),
+                    "--kinds".into(),
+                    "law".into(),
+                    "--date".into(),
+                    "2025-03-04".into(),
+                    "--sql-out".into(),
+                    p08_sql.to_string_lossy().into_owned(),
+                ]),
+                0
+            );
+            assert!(fs::read_to_string(&p08_sql)
+                .unwrap()
+                .contains("'2025-03-04'::date"));
+        }
+
+        let _ = fs::remove_dir_all(&outer_root);
     }
 
     #[test]
