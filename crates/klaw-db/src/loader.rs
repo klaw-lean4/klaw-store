@@ -43,22 +43,71 @@ pub fn parse_date(raw: &str) -> Option<NaiveDate> {
 
 /// 폴더 이름처럼 날짜가 다른 글자와 섞인 이름에서, 숫자 경계가 분명한 날짜 토큰만 뽑는다.
 /// 경계가 없는 숫자열(`202501011`)은 절삭하지 않고 날짜 없음으로 본다 (#745).
-fn extract_date_from_name(name: &str) -> Option<NaiveDate> {
+/// 서로 다른 유효 날짜 토큰이 둘 이상이면 첫째를 침묵으로 집지 않고 오류로 돌린다
+/// (klaw-lean4#929). 같은 날짜의 반복은 하나로 본다.
+fn extract_date_from_name(name: &str) -> Result<Option<NaiveDate>, String> {
     static RX: OnceLock<Regex> = OnceLock::new();
     let rx = RX.get_or_init(|| {
         Regex::new(r"(?:^|\D)(\d{4}-\d{2}-\d{2}|\d{4}\.\d{2}\.\d{2}|\d{4}/\d{2}/\d{2}|\d{8})(?:\D|$)").unwrap()
     });
-    // 첫 후보가 무효 날짜면 뒤 후보를 계속 찾는다.
+    // 무효 날짜 후보는 건너뛰고 뒤 후보를 계속 찾는다 (#745).
+    let mut found: Vec<NaiveDate> = Vec::new();
     let mut pos = 0usize;
     while pos < name.len() {
-        let c = rx.captures(&name[pos..])?;
+        let Some(c) = rx.captures(&name[pos..]) else {
+            break;
+        };
         let tok = c.get(1).unwrap();
-        if let Some(d) = parse_date(tok.as_str()) {
-            return Some(d);
+        match parse_date(tok.as_str()) {
+            Some(d) => {
+                if !found.contains(&d) {
+                    found.push(d);
+                }
+                pos += tok.end();
+            }
+            None => pos += tok.start() + 1,
         }
-        pos += tok.start() + 1;
     }
-    None
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(Some(found[0])),
+        _ => Err(format!(
+            "이름 {name:?}에 서로 다른 날짜 토큰이 {}개 있어 수집일을 정할 수 없음: {}",
+            found.len(),
+            found
+                .iter()
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// `--raw` 경로에서 수집일을 도출한다 (klaw-lean4#929).
+///
+/// 어휘 경로의 마지막 성분에 날짜가 있으면 그것을 쓴다. `--raw .`·`--raw snap/.`
+/// 처럼 마지막 성분이 없거나 날짜가 없으면 정규화한 실제 디렉터리 이름에서 찾는다.
+/// 스냅샷 디렉터리 안에서 `--raw .`로 실행해도 옛 스냅샷이 오늘 수집분으로
+/// 기록되지 않게 하기 위함이다. 날짜 토큰이 여럿이라 모호하면 종료 코드 2,
+/// 경로 정규화 자체가 실패하면 종료 코드 1과 함께 오류를 돌린다.
+fn derive_fetched_on_from_raw(raw: &Path) -> Result<Option<NaiveDate>, (i32, String)> {
+    if let Some(name) = raw.file_name() {
+        if let Some(d) =
+            extract_date_from_name(&name.to_string_lossy()).map_err(|e| (2, e))?
+        {
+            return Ok(Some(d));
+        }
+    }
+    let canon = fs::canonicalize(raw).map_err(|e| {
+        (
+            1,
+            format!("--raw 경로를 정규화할 수 없음: {}: {e}", raw.display()),
+        )
+    })?;
+    match canon.file_name() {
+        Some(name) => extract_date_from_name(&name.to_string_lossy()).map_err(|e| (2, e)),
+        None => Ok(None),
+    }
 }
 
 pub fn canonical_db_kind(kind: &str) -> Result<&'static str> {
@@ -2361,10 +2410,19 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("load: --raw 경로가 디렉터리가 아님: {}", raw.display());
         return 1;
     }
-    // 수집일 기본값은 한국 시간 오늘이다. UTC 오늘은 자정~오전 9시에 하루 전이 된다 (#745).
-    let fetched_on = explicit_date
-        .or_else(|| raw.file_name().and_then(|s| s.to_str()).and_then(extract_date_from_name))
-        .unwrap_or_else(|| (Utc::now() + chrono::Duration::hours(9)).date_naive());
+    // 수집일은 --date, --raw 경로 이름 순으로 정하고, 둘 다 없을 때만 한국 시간
+    // 오늘이다. UTC 오늘은 자정~오전 9시에 하루 전이 된다 (#745, klaw-lean4#929).
+    let fetched_on = match explicit_date {
+        Some(d) => d,
+        None => match derive_fetched_on_from_raw(&raw) {
+            Ok(Some(d)) => d,
+            Ok(None) => (Utc::now() + chrono::Duration::hours(9)).date_naive(),
+            Err((code, e)) => {
+                eprintln!("load: {e} (--date 로 수집일을 명시하세요)");
+                return code;
+            }
+        },
+    };
     // --limit 부분 적재 경고의 전체 개수가 뒤 종류까지 세도록 먼저 모두 발견한다.
     let mut discovered: Vec<(&String, Vec<PathBuf>)> = Vec::new();
     for k in &kind_list {
@@ -2960,10 +3018,16 @@ mod tests {
         assert_eq!(parse_date("2025-01.01"), None);
         assert!(parse_date("2025.01.01").is_some());
         assert_eq!(
-            extract_date_from_name("snap-20251301-20250101"),
+            extract_date_from_name("snap-20251301-20250101").unwrap(),
             NaiveDate::from_ymd_opt(2025, 1, 1)
         );
-        assert_eq!(extract_date_from_name("snap202501011"), None);
+        assert_eq!(extract_date_from_name("snap202501011").unwrap(), None);
+        // 같은 날짜 반복은 하나로, 서로 다른 날짜 둘은 모호 오류 (klaw-lean4#929)
+        assert_eq!(
+            extract_date_from_name("snap-20250101-2025-01-01").unwrap(),
+            NaiveDate::from_ymd_opt(2025, 1, 1)
+        );
+        assert!(extract_date_from_name("snap-20250101-20260202").is_err());
 
         // 속성 있는 태그, 빈 첫 태그, CDATA 속 가짜 태그, 숫자 엔티티, 섞인 마크업
         let xml = "<법령><공포번호></공포번호><공포번호 속성=\"a>b\">&#55;</공포번호><내용><![CDATA[<공포번호>999</공포번호>]]></내용></법령>";
@@ -2981,6 +3045,73 @@ mod tests {
         assert!(normalize_level("ordin", "").is_err());
         assert!(normalize_level("ordin", "자치법규").is_err());
         assert_eq!(normalize_level("ordin", "조례").unwrap(), "조례");
+    }
+
+    #[test]
+    fn issue_929_raw_dot_and_ambiguous_date_tokens() {
+        // 양성: 날짜 있는 스냅샷 디렉터리에서 --raw . 로 실행해도 그 날짜가 수집일이다.
+        // 음성: 날짜 토큰이 둘인 이름은 첫째를 침묵으로 집지 않고 --date 없이는 거부한다.
+        let tmp = std::env::temp_dir().join(format!("klaw_db_929_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let xml = "<법령><기본정보><법령ID>001234</법령ID><법령일련번호>100</법령일련번호><법령명_한글>시험법</법령명_한글><법종구분>법률</법종구분><시행일자>20250101</시행일자><공포일자>20241201</공포일자><공포번호>100</공포번호></기본정보><조문><조문단위><조문번호>1</조문번호><조문여부>조문</조문여부><조문내용>제1조(목적) 본문</조문내용></조문단위></조문></법령>";
+        let snap = tmp.join("snap-2025-03-04");
+        fs::create_dir_all(snap.join("law").join("body")).unwrap();
+        fs::write(snap.join("law").join("body").join("100.xml"), xml).unwrap();
+        assert_eq!(
+            derive_fetched_on_from_raw(&snap.join(".")).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 3, 4)
+        );
+        let out = tmp.join("out.sql");
+        let rc = run(&[
+            "--raw".into(), snap.join(".").to_string_lossy().into_owned(),
+            "--kinds".into(), "law".into(),
+            "--sql-out".into(), out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 0);
+        let sql = fs::read_to_string(&out).unwrap();
+        assert!(
+            sql.contains("'2025-03-04'::date"),
+            "수집일이 스냅샷 날짜여야 함: {sql}"
+        );
+
+        // 날짜 없는 실제 디렉터리는 도출 없음(오늘 폴백은 호출부 몫)
+        let plain = tmp.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        assert_eq!(derive_fetched_on_from_raw(&plain).unwrap(), None);
+
+        // 날짜 없는 심볼릭 링크 이름이어도 실제 대상 디렉터리 날짜를 찾는다
+        #[cfg(unix)]
+        {
+            let link = tmp.join("current");
+            std::os::unix::fs::symlink(&snap, &link).unwrap();
+            assert_eq!(
+                derive_fetched_on_from_raw(&link).unwrap(),
+                NaiveDate::from_ymd_opt(2025, 3, 4)
+            );
+        }
+
+        // 모호한 이름: --date 없이는 종료 코드 2로 거부하고 산출물을 만들지 않으며,
+        // --date 를 명시하면 그 날짜로 적재된다.
+        let amb = tmp.join("snap-2025-03-04-2026-01-02");
+        fs::create_dir_all(amb.join("law").join("body")).unwrap();
+        fs::write(amb.join("law").join("body").join("100.xml"), xml).unwrap();
+        let amb_out = tmp.join("amb.sql");
+        let rc = run(&[
+            "--raw".into(), amb.to_string_lossy().into_owned(),
+            "--kinds".into(), "law".into(),
+            "--sql-out".into(), amb_out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 2, "모호한 날짜 토큰은 거부해야 함");
+        assert!(!amb_out.exists());
+        let rc = run(&[
+            "--raw".into(), amb.to_string_lossy().into_owned(),
+            "--kinds".into(), "law".into(),
+            "--date".into(), "2026-01-02".into(),
+            "--sql-out".into(), amb_out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(rc, 0, "--date 명시 시 모호한 이름도 적재 가능해야 함");
+        assert!(fs::read_to_string(&amb_out).unwrap().contains("'2026-01-02'::date"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
