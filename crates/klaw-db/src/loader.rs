@@ -83,30 +83,42 @@ fn extract_date_from_name(name: &str) -> Result<Option<NaiveDate>, String> {
     }
 }
 
-/// `--raw` 경로에서 수집일을 도출한다 (klaw-lean4#929).
+/// `--raw` 경로에서 수집일을 도출한다 (klaw-lean4#929, #62).
 ///
-/// 어휘 경로의 마지막 성분에 날짜가 있으면 그것을 쓴다. `--raw .`·`--raw snap/.`
-/// 처럼 마지막 성분이 없거나 날짜가 없으면 정규화한 실제 디렉터리 이름에서 찾는다.
+/// 어휘 경로 마지막 성분의 날짜와 정규화한 실제 디렉터리 이름의 날짜를 모두
+/// 본다. `--raw .`·`--raw snap/.`처럼 마지막 성분이 없거나 날짜가 없으면 실제
+/// 디렉터리 날짜를 쓰고, 날짜 없는 심볼릭 링크 이름도 대상 날짜를 찾는다.
 /// 스냅샷 디렉터리 안에서 `--raw .`로 실행해도 옛 스냅샷이 오늘 수집분으로
-/// 기록되지 않게 하기 위함이다. 날짜 토큰이 여럿이라 모호하면 종료 코드 2,
-/// 경로 정규화 자체가 실패하면 종료 코드 1과 함께 오류를 돌린다.
+/// 기록되지 않게 하기 위함이다. 날짜 있는 심볼릭 링크 이름이 실제 대상 날짜와
+/// 다르면 어느 쪽이 수집일인지 침묵으로 정하지 않고 종료 코드 2로 거부해
+/// `--date` 명시를 요구한다. 한 이름 안에 서로 다른 날짜 토큰이 여럿인 경우도
+/// 종료 코드 2, 경로 정규화 자체가 실패하면 종료 코드 1과 함께 오류를 돌린다.
 fn derive_fetched_on_from_raw(raw: &Path) -> Result<Option<NaiveDate>, (i32, String)> {
-    if let Some(name) = raw.file_name() {
-        if let Some(d) =
-            extract_date_from_name(&name.to_string_lossy()).map_err(|e| (2, e))?
-        {
-            return Ok(Some(d));
-        }
-    }
+    let lexical = match raw.file_name() {
+        Some(name) => extract_date_from_name(&name.to_string_lossy()).map_err(|e| (2, e))?,
+        None => None,
+    };
     let canon = fs::canonicalize(raw).map_err(|e| {
         (
             1,
             format!("--raw 경로를 정규화할 수 없음: {}: {e}", raw.display()),
         )
     })?;
-    match canon.file_name() {
-        Some(name) => extract_date_from_name(&name.to_string_lossy()).map_err(|e| (2, e)),
-        None => Ok(None),
+    let actual = match canon.file_name() {
+        Some(name) => extract_date_from_name(&name.to_string_lossy()).map_err(|e| (2, e))?,
+        None => None,
+    };
+    match (lexical, actual) {
+        (Some(a), Some(b)) if a != b => Err((
+            2,
+            format!(
+                "--raw 이름의 날짜 {}와 실제 디렉터리 날짜 {}가 서로 달라 수집일을 정할 수 없음",
+                a.format("%Y-%m-%d"),
+                b.format("%Y-%m-%d")
+            ),
+        )),
+        (Some(d), _) | (None, Some(d)) => Ok(Some(d)),
+        (None, None) => Ok(None),
     }
 }
 
@@ -3088,6 +3100,40 @@ mod tests {
                 derive_fetched_on_from_raw(&link).unwrap(),
                 NaiveDate::from_ymd_opt(2025, 3, 4)
             );
+        }
+
+        // 날짜 있는 심볼릭 링크 이름이 실제 대상 날짜와 다르면 침묵으로
+        // 이름 쪽을 고르지 않고 거부한다 (#62). 같은 날짜면 그대로 도출한다.
+        #[cfg(unix)]
+        {
+            let same = tmp.join("snap-20250304");
+            std::os::unix::fs::symlink(&snap, &same).unwrap();
+            assert_eq!(
+                derive_fetched_on_from_raw(&same).unwrap(),
+                NaiveDate::from_ymd_opt(2025, 3, 4)
+            );
+            let conflict = tmp.join("snap-2026-01-02");
+            std::os::unix::fs::symlink(&snap, &conflict).unwrap();
+            let err = derive_fetched_on_from_raw(&conflict).unwrap_err();
+            assert_eq!(err.0, 2, "이름·대상 날짜 충돌은 종료 코드 2여야 함: {err:?}");
+            let conflict_out = tmp.join("conflict.sql");
+            let rc = run(&[
+                "--raw".into(), conflict.to_string_lossy().into_owned(),
+                "--kinds".into(), "law".into(),
+                "--sql-out".into(), conflict_out.to_string_lossy().into_owned(),
+            ]);
+            assert_eq!(rc, 2, "날짜 충돌은 --date 없이는 거부해야 함");
+            assert!(!conflict_out.exists());
+            let rc = run(&[
+                "--raw".into(), conflict.to_string_lossy().into_owned(),
+                "--kinds".into(), "law".into(),
+                "--date".into(), "2025-03-04".into(),
+                "--sql-out".into(), conflict_out.to_string_lossy().into_owned(),
+            ]);
+            assert_eq!(rc, 0, "--date 명시 시 날짜 충돌 이름도 적재 가능해야 함");
+            assert!(fs::read_to_string(&conflict_out)
+                .unwrap()
+                .contains("'2025-03-04'::date"));
         }
 
         // 모호한 이름: --date 없이는 종료 코드 2로 거부하고 산출물을 만들지 않으며,
