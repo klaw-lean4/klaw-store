@@ -9,7 +9,10 @@ updates:
     target-branch: "develop"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+      day: "tuesday"
+      time: "09:00"
+      timezone: "Asia/Seoul"
+    open-pull-requests-limit: 3
     commit-message:
       prefix: "chore(deps)"
     groups:
@@ -17,11 +20,34 @@ updates:
         patterns:
           - "sha2"
           - "md-5"
+      # minor·patch 갱신은 한 PR 로 묶는다.
+      minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    # klaw-*·ksem-* 내부 크레이트는 수동으로 관리한다.
+    # dependabot 이 구 태그를 최신으로 오판해 다운그레이드 PR 을 열지 않게 한다.
+    ignore:
+      - dependency-name: "klaw-*"
+      - dependency-name: "ksem-*"
   - package-ecosystem: "github-actions"
     directory: "/"
     target-branch: "develop"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+      day: "tuesday"
+      time: "09:00"
+      timezone: "Asia/Seoul"
+    open-pull-requests-limit: 3
     commit-message:
       prefix: "ci(deps)"
+    groups:
+      # minor·patch 갱신은 한 PR 로 묶는다.
+      minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
