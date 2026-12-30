@@ -354,6 +354,59 @@ fn collect_yaml_flow_kvs(
     }
 }
 
+/// Detects YAML anchor (`&name`) or alias (`*name`) node indicators outside quoted scalars.
+/// Wildcards inside quoted patterns (e.g. `"klaw-*"`) and non-node-start `*` (e.g.
+/// `github/codeql-action/*`) are not flagged.
+fn has_yaml_anchor_token(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                if q == '\'' && chars.get(i + 1) == Some(&'\'') {
+                    i += 1;
+                } else {
+                    quote = None;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let prev_non_ws = chars[..i].iter().rev().find(|c| !c.is_whitespace());
+            let scalar_start = match prev_non_ws {
+                None => true,
+                Some(p) => matches!(p, ':' | '-' | '[' | '{' | ',' | '?'),
+            };
+            if scalar_start {
+                quote = Some(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '&' || ch == '*' {
+            let prev_ok = i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], ':' | '-' | '[' | '{' | ',');
+            let next_ok = chars
+                .get(i + 1)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn has_unquoted_yaml_flow_brackets(s: &str) -> bool {
     let mut quote: Option<char> = None;
     let mut esc = false;
@@ -835,7 +888,11 @@ struct DepUpdateEntry {
     commit_prefix: Option<String>,
     groups: BTreeMap<String, Vec<String>>,
     group_update_types: BTreeMap<String, Vec<String>>,
+    group_update_types_declared: BTreeSet<String>,
+    group_update_types_item_groups: BTreeSet<String>,
     ignore_dependencies: Vec<String>,
+    ignore_item_lines: usize,
+    seen_keys: BTreeSet<String>,
     seen_group_subkeys: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -880,7 +937,8 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
             errs.push("dependabot.yml must not enable auto-merge".into());
         }
         if matches!(trimmed, "---" | "...")
-            || trimmed.starts_with(['&', '*', '!'])
+            || trimmed.starts_with('!')
+            || has_yaml_anchor_token(trimmed)
             || has_unquoted_yaml_flow_brackets(trimmed)
         {
             errs.push(format!(
@@ -908,6 +966,12 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
                            map_ind: usize,
                            errs: &mut Vec<String>| {
         *ctx = DepSubCtx::None;
+        if !upd.seen_keys.insert(key.to_string()) {
+            errs.push(format!(
+                "dependabot.yml:{line_no}: duplicate update key `{key}`"
+            ));
+            return;
+        }
         match key {
             "package-ecosystem" => upd.ecosystem = Some(unquote_yaml_scalar(val)),
             "directory" => upd.directory = Some(unquote_yaml_scalar(val)),
@@ -1113,9 +1177,18 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
                     if let Some(ui) = *update_types_indent {
                         if trimmed.starts_with("- ") && indent >= ui {
                             let ut = unquote_yaml_scalar(trimmed[2..].trim());
+                            upd.group_update_types_item_groups.insert(gname.clone());
                             if !DEPENDABOT_ALLOWED_UPDATE_TYPES.contains(&ut.as_str()) {
                                 errs.push(format!(
                                     "dependabot.yml:{line_no}: `groups.<name>.update-types` value `{ut}` is not allowed (allowlist: minor, patch; major rejected)"
+                                ));
+                            } else if upd
+                                .group_update_types
+                                .get(&gname)
+                                .is_some_and(|uts| uts.iter().any(|existing| existing == &ut))
+                            {
+                                errs.push(format!(
+                                    "dependabot.yml:{line_no}: `groups.<name>.update-types` value `{ut}` is duplicated (not allowed)"
                                 ));
                             } else {
                                 upd.group_update_types
@@ -1151,6 +1224,7 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
                             if k == "patterns" {
                                 *patterns_indent = Some(indent);
                             } else {
+                                upd.group_update_types_declared.insert(gname.clone());
                                 *update_types_indent = Some(indent);
                             }
                         }
@@ -1162,12 +1236,17 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
             }
             DepSubCtx::Ignore { base_indent } if indent > *base_indent => {
                 if let Some(item) = trimmed.strip_prefix("- ") {
+                    upd.ignore_item_lines += 1;
                     match split_yaml_kv(item.trim()) {
                         Some((k, v)) if k == "dependency-name" => {
                             let name = unquote_yaml_scalar(&v);
                             if !DEPENDABOT_ALLOWED_IGNORE_DEPENDENCIES.contains(&name.as_str()) {
                                 errs.push(format!(
                                     "dependabot.yml:{line_no}: `ignore.dependency-name` value `{name}` is not allowed (allowlist: klaw-*, ksem-*)"
+                                ));
+                            } else if upd.ignore_dependencies.iter().any(|d| d == &name) {
+                                errs.push(format!(
+                                    "dependabot.yml:{line_no}: duplicate `ignore.dependency-name` value `{name}`"
                                 ));
                             } else {
                                 upd.ignore_dependencies.push(name);
@@ -1199,6 +1278,29 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
             "dependabot.yml must define exactly 2 uncommented update entries (got {})",
             updates.len()
         ));
+    }
+
+    for upd in &updates {
+        for (gname, pats) in &upd.groups {
+            if pats.is_empty() {
+                errs.push(format!(
+                    "dependabot.yml group `{gname}` is missing a non-empty `patterns` list"
+                ));
+            }
+        }
+        for gname in &upd.group_update_types_declared {
+            if !upd.group_update_types_item_groups.contains(gname) {
+                errs.push(format!(
+                    "dependabot.yml group `{gname}` has an empty `update-types:` block"
+                ));
+            }
+        }
+        if upd.seen_keys.contains("ignore") && upd.ignore_item_lines == 0 {
+            errs.push(
+                "dependabot.yml `ignore:` block is empty (needs at least one `- dependency-name: ...` item)"
+                    .to_string(),
+            );
+        }
     }
 
     let check_entry = |eco_name: &str,
@@ -2029,6 +2131,74 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
                 1,
             ),
             "duplicate group key `update-types`",
+        ),
+        (
+            "duplicate update-types item",
+            extended_dep.replacen(
+                "        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                "        update-types:\n          - \"minor\"\n          - \"minor\"\n",
+                1,
+            ),
+            "`groups.<name>.update-types` value `minor` is duplicated",
+        ),
+        (
+            "duplicate ignore.dependency-name item",
+            extended_dep.replacen(
+                "      - dependency-name: \"ksem-*\"\n",
+                "      - dependency-name: \"klaw-*\"\n",
+                1,
+            ),
+            "duplicate `ignore.dependency-name` value `klaw-*`",
+        ),
+        (
+            "duplicate entry-level ignore block",
+            extended_dep.replacen(
+                ignore_block,
+                "    ignore:\n      - dependency-name: \"klaw-*\"\n      - dependency-name: \"ksem-*\"\n    ignore:\n      - dependency-name: \"klaw-*\"\n",
+                1,
+            ),
+            "duplicate update key `ignore`",
+        ),
+        (
+            "empty patterns block",
+            extended_dep.replacen(
+                "      minor-and-patch:\n        patterns:\n          - \"*\"\n        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                "      minor-and-patch:\n        patterns:\n        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                1,
+            ),
+            "missing a non-empty `patterns`",
+        ),
+        (
+            "empty update-types block",
+            extended_dep.replacen(
+                "        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                "        update-types:\n",
+                1,
+            ),
+            "has an empty `update-types:` block",
+        ),
+        (
+            "empty ignore block",
+            extended_dep.replacen(ignore_block, "    ignore:\n", 1),
+            "`ignore:` block is empty",
+        ),
+        (
+            "inline anchor timezone",
+            extended_dep.replacen(
+                "timezone: \"Asia/Seoul\"",
+                "timezone: &tz \"Asia/Seoul\"",
+                1,
+            ),
+            "flow/anchor/multi-doc",
+        ),
+        (
+            "alias patterns item",
+            extended_dep.replacen(
+                "      minor-and-patch:\n        patterns:\n          - \"*\"\n",
+                "      minor-and-patch:\n        patterns:\n          - *foo\n",
+                1,
+            ),
+            "flow/anchor/multi-doc",
         ),
     ];
     for (label, mutated, needle) in allowlist_bad {
