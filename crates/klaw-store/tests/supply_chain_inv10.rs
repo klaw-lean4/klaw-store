@@ -836,6 +836,7 @@ struct DepUpdateEntry {
     groups: BTreeMap<String, Vec<String>>,
     group_update_types: BTreeMap<String, Vec<String>>,
     ignore_dependencies: Vec<String>,
+    seen_group_subkeys: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1133,11 +1134,25 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
                         *update_types_indent = None;
                     }
                     match split_yaml_kv(&trimmed) {
-                        Some((k, v)) if k == "patterns" && v.is_empty() => {
-                            *patterns_indent = Some(indent);
-                        }
-                        Some((k, v)) if k == "update-types" && v.is_empty() => {
-                            *update_types_indent = Some(indent);
+                        Some((k, v))
+                            if (k == "patterns" || k == "update-types") && v.is_empty() =>
+                        {
+                            if !upd
+                                .seen_group_subkeys
+                                .entry(gname.clone())
+                                .or_default()
+                                .insert(k.to_string())
+                            {
+                                errs.push(format!(
+                                    "dependabot.yml:{line_no}: duplicate group key `{k}`"
+                                ));
+                                continue;
+                            }
+                            if k == "patterns" {
+                                *patterns_indent = Some(indent);
+                            } else {
+                                *update_types_indent = Some(indent);
+                            }
                         }
                         _ => errs.push(format!(
                             "dependabot.yml:{line_no}: unexpected group entry `{trimmed}` (allowlist: patterns, update-types)"
@@ -1996,6 +2011,24 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
                 1,
             ),
             "flow/anchor/multi-doc",
+        ),
+        (
+            "duplicate group patterns key",
+            extended_dep.replacen(
+                "      rustcrypto-digest:\n        patterns:\n          - \"sha2\"\n          - \"md-5\"\n",
+                "      rustcrypto-digest:\n        patterns:\n          - \"sha2\"\n          - \"md-5\"\n        patterns:\n          - \"sha2\"\n          - \"md-5\"\n",
+                1,
+            ),
+            "duplicate group key `patterns`",
+        ),
+        (
+            "duplicate group update-types key",
+            extended_dep.replacen(
+                "        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                "        update-types:\n          - \"minor\"\n          - \"patch\"\n        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                1,
+            ),
+            "duplicate group key `update-types`",
         ),
     ];
     for (label, mutated, needle) in allowlist_bad {
