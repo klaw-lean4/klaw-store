@@ -36,9 +36,9 @@ jobs:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: klaw-gov-662aeca7c09b
+          key: klaw-gov-74071e9c8650
       - name: Install klaw-gov
-        run: cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 662aeca7c09b88cadb21157d9b7e4ab3e4783b8c klaw-gov
+        run: cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 74071e9c86504275eb22e9a42cb9e974704063d0 klaw-gov
       - name: Run governance checks
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
