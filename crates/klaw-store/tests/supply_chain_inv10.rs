@@ -795,15 +795,47 @@ fn is_lower_hex_40(s: &str) -> bool {
         && !s.bytes().all(|b| b == b'0')
 }
 
+// klaw-spec#45 allowlist extension (parity with klaw-gov supply-chain-check).
+const DEPENDABOT_ALLOWED_DAYS: &[&str] = &[
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
+const DEPENDABOT_ALLOWED_UPDATE_TYPES: &[&str] = &["minor", "patch"];
+const DEPENDABOT_ALLOWED_IGNORE_DEPENDENCIES: &[&str] = &["klaw-*", "ksem-*"];
+const DEPENDABOT_ALLOWED_TIMEZONES: &[&str] = &["Asia/Seoul"];
+
+fn is_valid_schedule_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 5 || b[2] != b':' {
+        return false;
+    }
+    if !b[..2].iter().all(u8::is_ascii_digit) || !b[3..].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let hh = u32::from(b[0] - b'0') * 10 + u32::from(b[1] - b'0');
+    let mm = u32::from(b[3] - b'0') * 10 + u32::from(b[4] - b'0');
+    hh <= 23 && mm <= 59
+}
+
 #[derive(Default, Debug)]
 struct DepUpdateEntry {
     ecosystem: Option<String>,
     directory: Option<String>,
     target_branch: Option<String>,
     schedule_interval: Option<String>,
+    schedule_day: Option<String>,
+    schedule_time: Option<String>,
+    schedule_timezone: Option<String>,
     open_pr_limit: Option<String>,
     commit_prefix: Option<String>,
     groups: BTreeMap<String, Vec<String>>,
+    group_update_types: BTreeMap<String, Vec<String>>,
+    ignore_dependencies: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -816,6 +848,10 @@ enum DepSubCtx {
         group_indent: Option<usize>,
         current_group: Option<String>,
         patterns_indent: Option<usize>,
+        update_types_indent: Option<usize>,
+    },
+    Ignore {
+        base_indent: usize,
     },
 }
 
@@ -884,7 +920,11 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
                     group_indent: None,
                     current_group: None,
                     patterns_indent: None,
+                    update_types_indent: None,
                 };
+            }
+            "ignore" if val.is_empty() => {
+                *ctx = DepSubCtx::Ignore { base_indent: map_ind };
             }
             _ => errs.push(format!(
                 "dependabot.yml:{line_no}: unexpected update key `{key}`"
@@ -965,7 +1005,54 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
         match &mut sub_ctx {
             DepSubCtx::Schedule(base) if indent > *base => match split_yaml_kv(&trimmed) {
                 Some((k, v)) if k == "interval" => {
-                    upd.schedule_interval = Some(unquote_yaml_scalar(&v));
+                    if upd
+                        .schedule_interval
+                        .replace(unquote_yaml_scalar(&v))
+                        .is_some()
+                    {
+                        errs.push(format!(
+                            "dependabot.yml:{line_no}: duplicate schedule key `interval`"
+                        ));
+                    }
+                }
+                Some((k, v)) if k == "day" => {
+                    let val = unquote_yaml_scalar(&v);
+                    if !DEPENDABOT_ALLOWED_DAYS.contains(&val.as_str()) {
+                        errs.push(format!(
+                            "dependabot.yml:{line_no}: `schedule.day` value `{val}` is not allowed (allowlist: monday..sunday lowercase)"
+                        ));
+                    }
+                    if upd.schedule_day.replace(val).is_some() {
+                        errs.push(format!(
+                            "dependabot.yml:{line_no}: duplicate schedule key `day`"
+                        ));
+                    }
+                }
+                Some((k, v)) if k == "time" => {
+                    let val = unquote_yaml_scalar(&v);
+                    if !is_valid_schedule_time(&val) {
+                        errs.push(format!(
+                            "dependabot.yml:{line_no}: `schedule.time` value `{val}` must be 24h `HH:MM` in 00:00..23:59"
+                        ));
+                    }
+                    if upd.schedule_time.replace(val).is_some() {
+                        errs.push(format!(
+                            "dependabot.yml:{line_no}: duplicate schedule key `time`"
+                        ));
+                    }
+                }
+                Some((k, v)) if k == "timezone" => {
+                    let val = unquote_yaml_scalar(&v);
+                    if !DEPENDABOT_ALLOWED_TIMEZONES.contains(&val.as_str()) {
+                        errs.push(format!(
+                            "dependabot.yml:{line_no}: `schedule.timezone` value `{val}` is not allowed (allowlist: Asia/Seoul)"
+                        ));
+                    }
+                    if upd.schedule_timezone.replace(val).is_some() {
+                        errs.push(format!(
+                            "dependabot.yml:{line_no}: duplicate schedule key `timezone`"
+                        ));
+                    }
                 }
                 _ => errs.push(format!(
                     "dependabot.yml:{line_no}: unexpected schedule entry `{trimmed}`"
@@ -984,39 +1071,101 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
                 group_indent,
                 current_group,
                 patterns_indent,
+                update_types_indent,
             } if indent > *base_indent => {
                 let g_ind = *group_indent.get_or_insert(indent);
                 if indent == g_ind {
                     match split_yaml_kv(&trimmed) {
                         Some((gname, v)) if v.is_empty() => {
+                            if upd.groups.contains_key(&gname) {
+                                errs.push(format!(
+                                    "dependabot.yml:{line_no}: duplicate group `{gname}`"
+                                ));
+                            }
                             upd.groups.entry(gname.clone()).or_default();
+                            upd.group_update_types.entry(gname.clone()).or_default();
                             *current_group = Some(gname);
                             *patterns_indent = None;
+                            *update_types_indent = None;
                         }
                         _ => errs.push(format!(
                             "dependabot.yml:{line_no}: malformed group header `{trimmed}`"
                         )),
                     }
                 } else if let Some(gname) = current_group.clone() {
-                    if patterns_indent.is_none() {
-                        match split_yaml_kv(&trimmed) {
-                            Some((k, v)) if k == "patterns" && v.is_empty() => {
-                                *patterns_indent = Some(indent);
+                    if let Some(pi) = *patterns_indent {
+                        if trimmed.starts_with("- ") && indent >= pi {
+                            let pat = unquote_yaml_scalar(trimmed[2..].trim());
+                            if !pat.is_empty() {
+                                upd.groups.entry(gname).or_default().push(pat);
                             }
-                            _ => errs.push(format!(
-                                "dependabot.yml:{line_no}: expected `patterns:` under group `{gname}` (got `{trimmed}`)"
-                            )),
+                            continue;
                         }
-                    } else if indent >= patterns_indent.unwrap() && trimmed.starts_with("- ") {
-                        let pat = unquote_yaml_scalar(trimmed[2..].trim());
-                        if !pat.is_empty() {
-                            upd.groups.entry(gname).or_default().push(pat);
+                        if indent > pi {
+                            errs.push(format!(
+                                "dependabot.yml:{line_no}: unexpected group pattern entry `{trimmed}`"
+                            ));
+                            continue;
                         }
-                    } else {
-                        errs.push(format!(
-                            "dependabot.yml:{line_no}: unexpected group pattern entry `{trimmed}`"
-                        ));
+                        *patterns_indent = None;
                     }
+                    if let Some(ui) = *update_types_indent {
+                        if trimmed.starts_with("- ") && indent >= ui {
+                            let ut = unquote_yaml_scalar(trimmed[2..].trim());
+                            if !DEPENDABOT_ALLOWED_UPDATE_TYPES.contains(&ut.as_str()) {
+                                errs.push(format!(
+                                    "dependabot.yml:{line_no}: `groups.<name>.update-types` value `{ut}` is not allowed (allowlist: minor, patch; major rejected)"
+                                ));
+                            } else {
+                                upd.group_update_types
+                                    .entry(gname)
+                                    .or_default()
+                                    .push(ut);
+                            }
+                            continue;
+                        }
+                        if indent > ui {
+                            errs.push(format!(
+                                "dependabot.yml:{line_no}: unexpected update-types entry `{trimmed}`"
+                            ));
+                            continue;
+                        }
+                        *update_types_indent = None;
+                    }
+                    match split_yaml_kv(&trimmed) {
+                        Some((k, v)) if k == "patterns" && v.is_empty() => {
+                            *patterns_indent = Some(indent);
+                        }
+                        Some((k, v)) if k == "update-types" && v.is_empty() => {
+                            *update_types_indent = Some(indent);
+                        }
+                        _ => errs.push(format!(
+                            "dependabot.yml:{line_no}: unexpected group entry `{trimmed}` (allowlist: patterns, update-types)"
+                        )),
+                    }
+                }
+            }
+            DepSubCtx::Ignore { base_indent } if indent > *base_indent => {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    match split_yaml_kv(item.trim()) {
+                        Some((k, v)) if k == "dependency-name" => {
+                            let name = unquote_yaml_scalar(&v);
+                            if !DEPENDABOT_ALLOWED_IGNORE_DEPENDENCIES.contains(&name.as_str()) {
+                                errs.push(format!(
+                                    "dependabot.yml:{line_no}: `ignore.dependency-name` value `{name}` is not allowed (allowlist: klaw-*, ksem-*)"
+                                ));
+                            } else {
+                                upd.ignore_dependencies.push(name);
+                            }
+                        }
+                        _ => errs.push(format!(
+                            "dependabot.yml:{line_no}: `ignore` item must be `- dependency-name: ...` (allowlist: dependency-name): `{trimmed}`"
+                        )),
+                    }
+                } else {
+                    errs.push(format!(
+                        "dependabot.yml:{line_no}: `ignore` item only allows `- dependency-name: ...` (additional keys forbidden): `{trimmed}`"
+                    ));
                 }
             }
             _ => errs.push(format!(
@@ -1704,15 +1853,164 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
             "commented-out dependabot line `{target_line}` must fail audit: {ed:#?}"
         );
     }
-    // 허용 범위(1..=5) 내 open-pull-requests-limit 변경은 정상 통과해야 함(음성 대조)
-    let dep_limit_3 = dep.replace("open-pull-requests-limit: 5", "open-pull-requests-limit: 3");
+    // 허용 범위(1..=5) 내 다른 limit 값도 정상 통과해야 함(음성 대조). 현재 값이 3이면 2로,
+    // 아니면 3으로 바꿔 그룹핑으로 limit 이 이미 3인 dependabot.yml 에서도 변이가 no-op 이 되지 않게 한다.
+    let (limit_from, limit_to) = if dep.contains("open-pull-requests-limit: 3") {
+        ("open-pull-requests-limit: 3", "open-pull-requests-limit: 2")
+    } else {
+        ("open-pull-requests-limit: 5", "open-pull-requests-limit: 3")
+    };
+    let dep_limit_3 = dep.replace(limit_from, limit_to);
     assert_ne!(dep_limit_3, dep);
     fs::write(p3.join(".github/dependabot.yml"), &dep_limit_3).unwrap();
     let e_limit_ok = audit_supply_chain(&p3);
     assert!(
         e_limit_ok.is_empty(),
-        "allowed open-pull-requests-limit 3 must pass audit: {e_limit_ok:#?}"
+        "allowed open-pull-requests-limit within 1..=5 must pass audit: {e_limit_ok:#?}"
     );
+
+    // POS 3b (klaw-spec#45): extended allowlist keys (schedule day/time/timezone,
+    // groups update-types minor/patch, ignore dependency-name klaw-*/ksem-*)
+    // pass; every disallowed variant fails closed.
+    let extended_dep: &str = concat!(
+        "version: 2\n",
+        "updates:\n",
+        "  - package-ecosystem: \"cargo\"\n",
+        "    directory: \"/\"\n",
+        "    target-branch: \"develop\"\n",
+        "    schedule:\n",
+        "      interval: \"weekly\"\n",
+        "      day: \"tuesday\"\n",
+        "      time: \"09:00\"\n",
+        "      timezone: \"Asia/Seoul\"\n",
+        "    open-pull-requests-limit: 3\n",
+        "    commit-message:\n",
+        "      prefix: \"chore(deps)\"\n",
+        "    groups:\n",
+        "      rustcrypto-digest:\n",
+        "        patterns:\n",
+        "          - \"sha2\"\n",
+        "          - \"md-5\"\n",
+        "      minor-and-patch:\n",
+        "        patterns:\n",
+        "          - \"*\"\n",
+        "        update-types:\n",
+        "          - \"minor\"\n",
+        "          - \"patch\"\n",
+        "    ignore:\n",
+        "      - dependency-name: \"klaw-*\"\n",
+        "      - dependency-name: \"ksem-*\"\n",
+        "  - package-ecosystem: \"github-actions\"\n",
+        "    directory: \"/\"\n",
+        "    target-branch: \"develop\"\n",
+        "    schedule:\n",
+        "      interval: \"weekly\"\n",
+        "      day: \"tuesday\"\n",
+        "      time: \"09:00\"\n",
+        "      timezone: \"Asia/Seoul\"\n",
+        "    open-pull-requests-limit: 3\n",
+        "    commit-message:\n",
+        "      prefix: \"ci(deps)\"\n",
+        "    groups:\n",
+        "      minor-and-patch:\n",
+        "        patterns:\n",
+        "          - \"*\"\n",
+        "        update-types:\n",
+        "          - \"minor\"\n",
+        "          - \"patch\"\n"
+    );
+    let mut ext_errs = Vec::new();
+    audit_dependabot(extended_dep, &mut ext_errs);
+    assert!(
+        ext_errs.is_empty(),
+        "extended allowlist dependabot must pass audit: {ext_errs:#?}"
+    );
+    let ignore_block = "    ignore:\n      - dependency-name: \"klaw-*\"\n      - dependency-name: \"ksem-*\"\n";
+    let allowlist_bad: Vec<(&str, String, &str)> = vec![
+        (
+            "update-types major",
+            extended_dep.replacen("- \"minor\"", "- \"major\"", 1),
+            "update-types",
+        ),
+        (
+            "timezone UTC",
+            extended_dep.replacen("timezone: \"Asia/Seoul\"", "timezone: \"UTC\"", 1),
+            "schedule.timezone",
+        ),
+        (
+            "time not two digit",
+            extended_dep.replacen("time: \"09:00\"", "time: \"9:00\"", 1),
+            "schedule.time",
+        ),
+        (
+            "day uppercase",
+            extended_dep.replacen("day: \"tuesday\"", "day: \"Tuesday\"", 1),
+            "schedule.day",
+        ),
+        (
+            "ignore bad dependency",
+            extended_dep.replacen(
+                "dependency-name: \"klaw-*\"",
+                "dependency-name: \"other-*\"",
+                1,
+            ),
+            "ignore.dependency-name",
+        ),
+        (
+            "ignore extra key",
+            extended_dep.replacen(
+                "      - dependency-name: \"klaw-*\"\n",
+                "      - dependency-name: \"klaw-*\"\n        versions: \">=1\"\n",
+                1,
+            ),
+            "additional keys forbidden",
+        ),
+        (
+            "ignore scalar",
+            extended_dep.replacen(ignore_block, "    ignore: \"klaw-*\"\n", 1),
+            "ignore",
+        ),
+        (
+            "unknown schedule key",
+            extended_dep.replacen(
+                "      timezone: \"Asia/Seoul\"\n",
+                "      timezone: \"Asia/Seoul\"\n      cron: \"* * * * *\"\n",
+                1,
+            ),
+            "unexpected schedule entry",
+        ),
+        (
+            "unknown group key",
+            extended_dep.replacen(
+                "      minor-and-patch:\n",
+                "      minor-and-patch:\n        exclude-patterns:\n          - \"foo\"\n",
+                1,
+            ),
+            "unexpected group entry",
+        ),
+        (
+            "flow update-types",
+            extended_dep.replacen(
+                "        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                "        update-types: [\"minor\", \"patch\"]\n",
+                1,
+            ),
+            "flow/anchor/multi-doc",
+        ),
+    ];
+    for (label, mutated, needle) in allowlist_bad {
+        assert_ne!(
+            mutated.as_str(),
+            extended_dep,
+            "allowlist NEG `{label}` mutation must not be a no-op"
+        );
+        let mut e = Vec::new();
+        audit_dependabot(&mutated, &mut e);
+        assert!(
+            e.iter().any(|x| x.contains(needle)),
+            "allowlist NEG `{label}` expected `{needle}`, got {e:#?}"
+        );
+    }
 
     // POS 4: 멤버 크레이트 죽은 Cargo.lock, publish=false 누락, 비-workspace 의존성, release 산술 검사 약화 거부
     let p4 = tmp_base.join("pos_bad_manifest");
