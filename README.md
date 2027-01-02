@@ -18,7 +18,7 @@ Klaw 2-Plane 스토어·질의·DB 적재·서빙 API 저장소입니다.
 ### 데이터베이스 계약 (`db/`)
 - `db/schema.sql`, `db/migrations/`: PostgreSQL 스키마 및 마이그레이션
 - `db/es_index_template.json`: Elasticsearch 인덱스 템플릿
-- `db/openapi.yaml`: `klaw-lean4/klaw-spec@v0.1.0` `openapi/v1/openapi.yaml`과 동기화된 OpenAPI 3.1 계약
+- `db/openapi.yaml`: `klaw-lean4/klaw-spec@v2.0.0` `openapi/v1/openapi.yaml` 기준 OpenAPI 3.1 계약 (로컬 확장: StoreDeferred 503, POST updatePipeline·updateMetricsSummary — 정본 동기화 후속 이슈 참조)
 - `db/pgbackrest.conf.tmpl`: pgBackRest 설정 템플릿
 - `db/README.md`: DB 아키텍처 및 운영 안내
 
