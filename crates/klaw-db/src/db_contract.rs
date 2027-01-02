@@ -750,3 +750,41 @@ fn contract_helpers_do_not_leak_across_tables_or_strings_879() {
     let paths = readme_paths("[db/schema.sql](db/README.md#구성)");
     assert!(paths.contains("db/schema.sql") && paths.contains("db/README.md"), "{paths:?}");
 }
+
+
+#[test]
+fn spec_md_rev_parity_and_backtick_paths_exist() {
+    let root = repo_root();
+    let spec = std::fs::read_to_string(root.join("SPEC.md")).expect("SPEC.md");
+    let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("ci.yml");
+    // 1) SPEC.md klaw-spec rev must match ci.yml --rev (40-hex SHA)
+    let extract_hex = |s: &str, marker: &str| -> Option<String> {
+        let i = s.find(marker)? + marker.len();
+        let hex: String = s[i..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        if hex.len() >= 7 { Some(hex) } else { None }
+    };
+    let spec_rev = spec.lines()
+        .find_map(|l| extract_hex(l, "rev `"))
+        .expect("SPEC.md must contain rev `<hex>`");
+    let ci_rev = ci.lines()
+        .find_map(|l| extract_hex(l, "--rev "))
+        .expect("ci.yml must contain --rev <hex>");
+    assert_eq!(spec_rev, ci_rev, "SPEC.md rev {spec_rev} != ci.yml rev {ci_rev}");
+    // 2) Backtick paths in SPEC.md that start with crates/, db/, scripts/ must exist
+    let mut checked = 0;
+    for line in spec.lines() {
+        let mut rest = line;
+        while let Some(s) = rest.find('`') {
+            let after = &rest[s+1..];
+            if let Some(e) = after.find('`') {
+                let p = &after[..e];
+                if p.starts_with("crates/") || p.starts_with("db/") || p.starts_with("scripts/") {
+                    assert!(root.join(p).exists(), "SPEC.md backtick path `{p}` missing");
+                    checked += 1;
+                }
+                rest = &after[e+1..];
+            } else { break; }
+        }
+    }
+    assert!(checked >= 5, "expected >=5 local backtick paths in SPEC.md, got {checked}");
+}

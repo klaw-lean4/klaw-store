@@ -8,9 +8,9 @@
 - **벤치마크**: `crates/klaw-bench`
 
 ## 외부 명세 및 의존성
-- OpenAPI 계약 정본: `klaw-lean4/klaw-spec@v0.1.0` (`openapi/v1/openapi.yaml` ↔ `db/openapi.yaml`)
-- XML 파서: `klaw-xml` (`klaw-lean4/klaw-ingest@v0.1.0`)
-- 한국어 프론트엔드: `ksem-front` (`klaw-lean4/klaw-parser@v0.1.0`)
+- OpenAPI 계약 정본: `klaw-lean4/klaw-spec@v2.0.0` (rev `279ada60fc04653824f82a2191eab00d3f2f5e2d`, `openapi/v1/openapi.yaml` ↔ `db/openapi.yaml`)
+- XML 파서: `klaw-xml` (`klaw-lean4/klaw-ingest@v0.1.1`)
+- 한국어 프론트엔드: `ksem-front` (`klaw-lean4/klaw-parser@v0.1.1`)
 - Rust 툴체인 고정: `1.100.1` (`rust-toolchain.toml`)
 
 ## 검증 기준
