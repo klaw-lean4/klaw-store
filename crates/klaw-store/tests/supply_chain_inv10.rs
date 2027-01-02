@@ -2915,6 +2915,24 @@ fn inv10_ci_gov_cache_key_matches_rev_prefix_controls() {
             "duplicate `with.key` on governance job",
         ),
         (
+            "duplicate-with-block",
+            ci_original.replacen(
+                gov_cache_with,
+                "        with:\n          key: klaw-gov-279ada60fc04\n        with:\n          save-if: true\n",
+                1,
+            ),
+            "malformed `with.key` mapping",
+        ),
+        (
+            "flow-with-nested-key-token",
+            ci_original.replacen(
+                gov_cache_with,
+                "        with: { key: klaw-gov-279ada60fc04, env: { Key: sneaky } }\n",
+                1,
+            ),
+            "malformed `with.key` mapping",
+        ),
+        (
             "key-outside-with",
             ci_original.replacen(gov_cache_with, "        key: klaw-gov-279ada60fc04\n", 1),
             "malformed `with.key` mapping",
@@ -3004,6 +3022,17 @@ fn inv10_ci_gov_cache_key_matches_rev_prefix_controls() {
             "install-step-removed",
             ci_original.replacen(install_line, "run: echo skipped", 1),
             "governance job must install `klaw-gov`",
+        ),
+        (
+            "install-conflicting-rev",
+            ci_original.replacen(
+                install_line,
+                &format!(
+                    "{install_line}\n      - name: Install klaw-gov alt\n        run: cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 0123456789abcdef0123456789abcdef01234567 klaw-gov"
+                ),
+                1,
+            ),
+            "conflicting `klaw-gov` `--rev` pins",
         ),
     ];
     for (label, mutated, want) in &install_negs {
