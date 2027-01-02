@@ -15,7 +15,7 @@
 
 ## 검증 기준
 - `bash scripts/check.sh` (`bash -n`, `cargo build --locked --workspace`, `cargo test --locked --workspace`)
-- CI `check` 및 `governance` (`klaw-gov` from `klaw-lean4/klaw-spec@v0.1.0`) 통과
+- CI `check` 및 `governance` (`klaw-gov` from `klaw-lean4/klaw-spec@v2.0.0`, rev `279ada60fc04653824f82a2191eab00d3f2f5e2d`) 통과
 
 ## 지원 OS 범위 및 파일 무결성 신뢰 경계 (#27)
 - **Tier-1 운영 및 CI 타깃 (`unix`: Linux / macOS)**:

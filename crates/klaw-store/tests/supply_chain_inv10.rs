@@ -848,6 +848,125 @@ fn is_lower_hex_40(s: &str) -> bool {
         && !s.bytes().all(|b| b == b'0')
 }
 
+fn act_is_rust_cache(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower == "swatinem/rust-cache"
+        || lower.starts_with("swatinem/rust-cache@")
+        || lower.starts_with("swatinem/rust-cache/")
+}
+
+/// flow mapping 안에 `key`(대소문자 무시) 토큰이 하나라도 있으면 true.
+fn flow_contains_key_ci(flow: &str) -> bool {
+    let s = flow.trim();
+    if !flow_braces_balanced(s) {
+        return true;
+    }
+    for item in split_flow_items(&s[1..s.len() - 1]) {
+        let Some((k, v)) = split_yaml_kv(item) else {
+            return true;
+        };
+        if k.eq_ignore_ascii_case("key") {
+            return true;
+        }
+        let vt = v.trim();
+        if vt.starts_with('{') && flow_contains_key_ci(vt) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Default)]
+struct PendingStep {
+    dash_indent: usize,
+    job: Option<String>,
+    rust_cache_uses_line: Option<usize>,
+    saw_with: bool,
+    in_with: bool,
+    with_indent: usize,
+    with_child_indent: Option<usize>,
+    key_values: Vec<(usize, String)>,
+    malformed: bool,
+}
+
+#[derive(Debug, Default)]
+struct RustCacheKeyObservation {
+    uses_line: usize,
+    job: Option<String>,
+    keys: Vec<(usize, String)>,
+    malformed: bool,
+}
+
+fn finalize_step(pending: &mut Option<PendingStep>, obs: &mut Vec<RustCacheKeyObservation>) {
+    let Some(ps) = pending.take() else {
+        return;
+    };
+    if let Some(uses_line) = ps.rust_cache_uses_line {
+        obs.push(RustCacheKeyObservation {
+            uses_line,
+            job: ps.job.clone(),
+            keys: ps.key_values.clone(),
+            malformed: ps.malformed,
+        });
+    }
+}
+
+/// `cargo install ... klaw-gov` 설치는 `--locked --git https://github.com/klaw-lean4/klaw-spec --rev <40-hex>` 로
+/// 고정되어야 하며, 검증된 `--rev` 를 캡처해 rust-cache key prefix 대조에 사용한다.
+fn audit_klaw_gov_install(
+    name: &str,
+    line_no: usize,
+    command: &str,
+    klaw_gov_rev: &mut Option<String>,
+    saw_install: &mut bool,
+    errs: &mut Vec<String>,
+) {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let is_cargo_install = words.first() == Some(&"cargo") && words.get(1) == Some(&"install");
+    if !is_cargo_install || !words.contains(&"klaw-gov") {
+        errs.push(format!(
+            "{name}:{line_no}: `cargo install ... klaw-gov` must run as a standalone simple command"
+        ));
+        return;
+    }
+    let has_locked = words.contains(&"--locked");
+    let has_mutable_ref = words.iter().any(|w| {
+        matches!(*w, "--tag" | "--branch") || w.starts_with("--tag=") || w.starts_with("--branch=")
+    });
+    let git_ok = words.windows(2).any(|pair| {
+        pair[0] == "--git"
+            && matches!(
+                pair[1],
+                "https://github.com/klaw-lean4/klaw-spec"
+                    | "https://github.com/klaw-lean4/klaw-spec.git"
+            )
+    });
+    let rev = words
+        .windows(2)
+        .find(|pair| pair[0] == "--rev" && is_lower_hex_40(pair[1]))
+        .map(|pair| pair[1]);
+    let Some(rev) = rev else {
+        errs.push(format!(
+            "{name}:{line_no}: `cargo install ... klaw-gov` must pin `--locked --git https://github.com/klaw-lean4/klaw-spec --rev <40-hex>` without `--tag`/`--branch`"
+        ));
+        return;
+    };
+    if !has_locked || has_mutable_ref || !git_ok {
+        errs.push(format!(
+            "{name}:{line_no}: `cargo install ... klaw-gov` must pin `--locked --git https://github.com/klaw-lean4/klaw-spec --rev <40-hex>` without `--tag`/`--branch`"
+        ));
+        return;
+    }
+    *saw_install = true;
+    match klaw_gov_rev.as_deref() {
+        Some(prev) if prev != rev => errs.push(format!(
+            "{name}:{line_no}: conflicting `klaw-gov` `--rev` pins (`{prev}` vs `{rev}`)"
+        )),
+        Some(_) => {}
+        None => *klaw_gov_rev = Some(rev.to_string()),
+    }
+}
+
 // klaw-spec#45 allowlist extension (parity with klaw-gov supply-chain-check).
 const DEPENDABOT_ALLOWED_DAYS: &[&str] = &[
     "monday",
@@ -1409,6 +1528,12 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         let mut top_contents_read = false;
         let mut in_block_scalar: Option<usize> = None;
         let mut uses_count = 0usize;
+        let mut klaw_gov_rev: Option<String> = None;
+        let mut saw_klaw_gov_install = false;
+        let mut rust_cache_obs: Vec<RustCacheKeyObservation> = Vec::new();
+        let mut in_jobs_block = false;
+        let mut current_job: Option<String> = None;
+        let mut pending_step: Option<PendingStep> = None;
 
         for (idx, raw) in text.lines().enumerate() {
             let line_no = idx + 1;
@@ -1437,6 +1562,21 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     }
                     continue;
                 }
+            }
+
+            let is_step_dash = trimmed == "-" || trimmed.starts_with("- ");
+            if pending_step
+                .as_ref()
+                .is_some_and(|ps| indent <= ps.dash_indent)
+            {
+                finalize_step(&mut pending_step, &mut rust_cache_obs);
+            }
+            if is_step_dash {
+                pending_step = Some(PendingStep {
+                    dash_indent: indent,
+                    job: current_job.clone(),
+                    ..Default::default()
+                });
             }
 
             let mut cur = trimmed;
@@ -1480,6 +1620,84 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 line_kvs.insert(0, (k, v));
             }
 
+            if let Some((fk, _)) = line_kvs.first() {
+                if indent == 0 {
+                    in_jobs_block = fk == "jobs";
+                    current_job = None;
+                } else if in_jobs_block && indent == 2 {
+                    current_job = Some(fk.clone());
+                }
+            }
+
+            // `Swatinem/rust-cache` 스텝 컨텍스트와 `with.key` 를 추적한다(ci.yml 캐시 key 게이트 재료).
+            let own_kv = line_kvs.first().cloned();
+            if let Some(ps) = pending_step.as_mut() {
+                if !is_step_dash && ps.in_with && indent <= ps.with_indent {
+                    ps.in_with = false;
+                }
+                if let Some((k, v)) = own_kv.as_ref() {
+                    let v_trim = v.trim();
+                    if k == "with" && indent <= ps.dash_indent + 2 {
+                        if ps.saw_with {
+                            ps.malformed = true;
+                        }
+                        ps.saw_with = true;
+                        if v_trim.is_empty() {
+                            ps.in_with = true;
+                            ps.with_indent = if is_step_dash {
+                                ps.dash_indent + 2
+                            } else {
+                                indent
+                            };
+                        } else if v_trim.starts_with('{') {
+                            if !flow_braces_balanced(v_trim) {
+                                ps.malformed = true;
+                            } else {
+                                for item in split_flow_items(&v_trim[1..v_trim.len() - 1]) {
+                                    let Some((fk, fv)) = split_yaml_kv(item) else {
+                                        ps.malformed = true;
+                                        continue;
+                                    };
+                                    let fv_trim = fv.trim();
+                                    if fk == "key" {
+                                        if fv_trim.starts_with('{') || fv_trim.starts_with('[') {
+                                            ps.malformed = true;
+                                        } else {
+                                            ps.key_values.push((line_no, unquote_yaml_scalar(&fv)));
+                                        }
+                                    } else if fk.eq_ignore_ascii_case("key")
+                                        || (fv_trim.starts_with('{')
+                                            && flow_contains_key_ci(fv_trim))
+                                    {
+                                        ps.malformed = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            ps.malformed = true;
+                        }
+                    } else if ps.in_with && indent > ps.with_indent {
+                        if ps.with_child_indent.is_none() {
+                            ps.with_child_indent = Some(indent);
+                        }
+                        let direct = ps.with_child_indent == Some(indent);
+                        if k == "key" {
+                            if !direct || v_trim.starts_with('{') || v_trim.starts_with('[') {
+                                ps.malformed = true;
+                            } else {
+                                ps.key_values.push((line_no, unquote_yaml_scalar(v)));
+                            }
+                        } else if k.eq_ignore_ascii_case("key")
+                            || (v_trim.starts_with('{') && flow_contains_key_ci(v_trim))
+                        {
+                            ps.malformed = true;
+                        }
+                    } else if k.eq_ignore_ascii_case("key") {
+                        ps.malformed = true;
+                    }
+                }
+            }
+
             for (k, v) in line_kvs {
                 if k == "permissions" {
                     if indent == 0 && trimmed == "permissions:" && !saw_top_perm {
@@ -1503,11 +1721,90 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                             "{name}:{line_no}: unpinned action `{target}` (expected 40-char lowercase SHA)"
                         )),
                     }
+                    if act_is_rust_cache(&target) {
+                        if let Some(ps) = pending_step.as_mut() {
+                            if ps.rust_cache_uses_line.is_some()
+                                && ps.rust_cache_uses_line != Some(line_no)
+                            {
+                                errs.push(format!(
+                                    "{name}:{line_no}: duplicate `uses:` on `Swatinem/rust-cache` step is forbidden"
+                                ));
+                            } else if ps.rust_cache_uses_line.is_none() {
+                                ps.rust_cache_uses_line = Some(line_no);
+                            }
+                        } else {
+                            errs.push(format!(
+                                "{name}:{line_no}: `Swatinem/rust-cache` step must be a `-` list entry"
+                            ));
+                        }
+                    }
+                } else if k == "run" {
+                    let cmd = unquote_yaml_scalar(&v);
+                    if cmd.contains("cargo") && cmd.contains("install") && cmd.contains("klaw-gov")
+                    {
+                        audit_klaw_gov_install(
+                            &name,
+                            line_no,
+                            &cmd,
+                            &mut klaw_gov_rev,
+                            &mut saw_klaw_gov_install,
+                            &mut errs,
+                        );
+                    }
                 }
             }
 
             if starts_block_scalar {
                 in_block_scalar = Some(indent);
+            }
+        }
+        finalize_step(&mut pending_step, &mut rust_cache_obs);
+        if name == "ci.yml" {
+            if !saw_klaw_gov_install {
+                errs.push(
+                    "ci.yml: governance job must install `klaw-gov` with `--locked --git https://github.com/klaw-lean4/klaw-spec --rev <40-hex>`"
+                        .into(),
+                );
+            }
+            if let Some(rev) = klaw_gov_rev.as_deref() {
+                let expected_key = format!("klaw-gov-{}", &rev[..12]);
+                let mut saw_governance_cache_step = false;
+                for obs in &rust_cache_obs {
+                    let job = obs.job.as_deref().unwrap_or("<unknown>");
+                    let is_governance = obs.job.as_deref() == Some("governance");
+                    if is_governance {
+                        saw_governance_cache_step = true;
+                    }
+                    if obs.malformed {
+                        errs.push(format!(
+                            "ci.yml:{}: `Swatinem/rust-cache` step in job `{job}` has malformed `with.key` mapping (expected `with.key: {expected_key}`)",
+                            obs.uses_line
+                        ));
+                        continue;
+                    }
+                    if is_governance {
+                        match obs.keys.as_slice() {
+                            [(_, key)] if key == &expected_key => {}
+                            [(line, key)] => errs.push(format!(
+                                "ci.yml:{line}: governance job `Swatinem/rust-cache` `with.key` must equal the `klaw-gov` `--rev` 12-char prefix (`{expected_key}`), got `{key}`"
+                            )),
+                            [] => errs.push(format!(
+                                "ci.yml:{}: governance job `Swatinem/rust-cache` step must set `with.key: {expected_key}`",
+                                obs.uses_line
+                            )),
+                            many => errs.push(format!(
+                                "ci.yml:{}: duplicate `with.key` on governance job `Swatinem/rust-cache` step is forbidden ({} values)",
+                                obs.uses_line,
+                                many.len()
+                            )),
+                        }
+                    }
+                }
+                if !saw_governance_cache_step {
+                    errs.push(format!(
+                        "ci.yml: governance job must include a `Swatinem/rust-cache` step with `with.key: {expected_key}`"
+                    ));
+                }
             }
         }
         if !saw_top_perm || !top_contents_read {
@@ -2463,6 +2760,271 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
     assert!(
         audit_supply_chain(&p7).is_empty(),
         "restored member manifest fixture must pass audit"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn inv10_ci_gov_cache_key_matches_rev_prefix_controls() {
+    let real_root = workspace_root();
+    let baseline_errs = audit_supply_chain(&real_root);
+    assert!(
+        baseline_errs.is_empty(),
+        "workspace root failed supply-chain audit: {baseline_errs:#?}"
+    );
+
+    let tmp_base =
+        std::env::temp_dir().join(format!("klaw_store_sc_inv10_cache_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_base);
+    let p = tmp_base.join("cache_key_controls");
+    copy_fixture(&real_root, &p);
+
+    let ci_original = fs::read_to_string(real_root.join(".github/workflows/ci.yml")).unwrap();
+    let rev = "279ada60fc04653824f82a2191eab00d3f2f5e2d";
+    let key_line = "          key: klaw-gov-279ada60fc04";
+    let key_value = "klaw-gov-279ada60fc04";
+    let expected_key = format!("klaw-gov-{}", &rev[..12]);
+    assert_eq!(expected_key, key_value);
+    assert_eq!(
+        ci_original.matches(rev).count(),
+        1,
+        "ci.yml must carry exactly one klaw-gov --rev pin"
+    );
+    assert_eq!(
+        ci_original.matches(key_value).count(),
+        1,
+        "ci.yml must carry exactly one klaw-gov cache key"
+    );
+
+    // POS-1: 기준선 fixture 통과.
+    let clean = audit_supply_chain(&p);
+    assert!(
+        clean.is_empty(),
+        "baseline fixture must pass audit: {clean:#?}"
+    );
+
+    // POS-2: 따옴표 스칼라와 flow mapping 도 같은 캐시 key 값으로 정규화되어 통과해야 함.
+    for (label, mutated) in [
+        (
+            "double-quoted-value",
+            ci_original.replacen(key_value, "\"klaw-gov-279ada60fc04\"", 1),
+        ),
+        (
+            "single-quoted-value",
+            ci_original.replacen(key_value, "'klaw-gov-279ada60fc04'", 1),
+        ),
+        (
+            "flow-with-mapping",
+            ci_original.replacen(
+                "        with:\n          key: klaw-gov-279ada60fc04",
+                "        with: { key: klaw-gov-279ada60fc04 }",
+                1,
+            ),
+        ),
+    ] {
+        assert_ne!(mutated, ci_original, "POS `{label}` mutation did not apply");
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let e = audit_supply_chain(&p);
+        assert!(e.is_empty(), "POS `{label}` must pass audit: {e:#?}");
+    }
+
+    // POS-3: `--rev` 핀과 12자 key prefix 를 함께 옮겨도 통과해야 함(리터럴 하드코딩 아님을 고정).
+    let moved_rev = "0123456789abcdef0123456789abcdef01234567";
+    let moved_pair =
+        ci_original
+            .replacen(rev, moved_rev, 1)
+            .replacen(key_value, "klaw-gov-0123456789ab", 1);
+    assert_ne!(moved_pair, ci_original);
+    assert_eq!(moved_pair.matches(moved_rev).count(), 1);
+    assert!(moved_pair.contains("key: klaw-gov-0123456789ab"));
+    fs::write(p.join(".github/workflows/ci.yml"), &moved_pair).unwrap();
+    let e_pair = audit_supply_chain(&p);
+    assert!(
+        e_pair.is_empty(),
+        "POS moved rev+key pair must pass audit: {e_pair:#?}"
+    );
+
+    // NEG: governance rust-cache key 와 고정된 rev prefix 가 어긋나는 모든 변이는 실패해야 함.
+    let check_cache_uses =
+        "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n";
+    let gov_cache_with = "        with:\n          key: klaw-gov-279ada60fc04\n";
+    let gov_cache_step = "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n        with:\n          key: klaw-gov-279ada60fc04\n";
+    assert!(ci_original.contains(check_cache_uses));
+    assert!(ci_original.contains(gov_cache_with));
+    assert!(ci_original.contains(gov_cache_step));
+    let moved_key_to_check_job = ci_original.replacen(gov_cache_with, "", 1).replacen(
+        check_cache_uses,
+        &format!("{check_cache_uses}        with:\n          key: klaw-gov-279ada60fc04\n"),
+        1,
+    );
+    assert_ne!(moved_key_to_check_job, ci_original);
+    let mismatch_msg = "must equal the `klaw-gov` `--rev` 12-char prefix";
+    let neg_cases: Vec<(&str, String, &str)> = vec![
+        (
+            "stale-old-prefix",
+            ci_original.replacen(key_value, "klaw-gov-928209874929", 1),
+            mismatch_msg,
+        ),
+        (
+            "one-char-off-prefix",
+            ci_original.replacen(key_value, "klaw-gov-279ada60fc05", 1),
+            mismatch_msg,
+        ),
+        (
+            "short-prefix",
+            ci_original.replacen(key_value, "klaw-gov-279ada60fc0", 1),
+            mismatch_msg,
+        ),
+        (
+            "full-40-hex-key",
+            ci_original.replacen(
+                key_value,
+                "klaw-gov-279ada60fc04653824f82a2191eab00d3f2f5e2d",
+                1,
+            ),
+            mismatch_msg,
+        ),
+        (
+            "empty-key",
+            ci_original.replacen(key_line, "          key:", 1),
+            mismatch_msg,
+        ),
+        (
+            "case-variant-key-name",
+            ci_original.replacen(key_line, "          Key: klaw-gov-279ada60fc04", 1),
+            "malformed `with.key` mapping",
+        ),
+        (
+            "missing-key-line",
+            ci_original.replacen(gov_cache_with, "", 1),
+            "step must set `with.key:",
+        ),
+        (
+            "commented-out-key",
+            ci_original.replacen(key_line, "          # key: klaw-gov-279ada60fc04", 1),
+            "step must set `with.key:",
+        ),
+        (
+            "duplicate-key",
+            ci_original.replacen(
+                &format!("{key_line}\n"),
+                "          key: klaw-gov-279ada60fc04\n          key: klaw-gov-928209874929\n",
+                1,
+            ),
+            "duplicate `with.key` on governance job",
+        ),
+        (
+            "key-outside-with",
+            ci_original.replacen(gov_cache_with, "        key: klaw-gov-279ada60fc04\n", 1),
+            "malformed `with.key` mapping",
+        ),
+        (
+            "key-under-env",
+            ci_original.replacen(
+                gov_cache_with,
+                "        env:\n          key: klaw-gov-279ada60fc04\n",
+                1,
+            ),
+            "malformed `with.key` mapping",
+        ),
+        (
+            "with-before-uses-mismatch",
+            ci_original.replacen(
+                gov_cache_step,
+                "      - with:\n          key: klaw-gov-928209874929\n        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n",
+                1,
+            ),
+            mismatch_msg,
+        ),
+        (
+            "flow-with-mismatch",
+            ci_original.replacen(
+                gov_cache_with,
+                "        with: { key: klaw-gov-928209874929 }\n",
+                1,
+            ),
+            mismatch_msg,
+        ),
+        (
+            "rev-only-moved",
+            ci_original.replacen(rev, moved_rev, 1),
+            mismatch_msg,
+        ),
+        (
+            "key-only-moved",
+            ci_original.replacen(key_value, "klaw-gov-0123456789ab", 1),
+            mismatch_msg,
+        ),
+        (
+            "key-moved-to-check-job",
+            moved_key_to_check_job,
+            "step must set `with.key:",
+        ),
+        (
+            "governance-cache-step-removed",
+            ci_original.replacen(gov_cache_step, "", 1),
+            "governance job must include a `Swatinem/rust-cache` step with `with.key:",
+        ),
+    ];
+    for (label, mutated, want) in &neg_cases {
+        assert_ne!(
+            *mutated, ci_original,
+            "NEG `{label}` mutation did not apply"
+        );
+        fs::write(p.join(".github/workflows/ci.yml"), mutated).unwrap();
+        let e = audit_supply_chain(&p);
+        assert!(
+            e.iter()
+                .any(|x| x.contains("Swatinem/rust-cache") && x.contains(want)),
+            "NEG `{label}` must fail cache-key gate with `{want}`: {e:#?}"
+        );
+    }
+
+    // NEG: `klaw-gov` 설치 핀이 사라지거나 가변 ref/--locked 누락으로 바뀌면 rev 를 도출할 수 없으므로 실패해야 함.
+    let install_line = "run: cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov";
+    assert!(ci_original.contains(install_line));
+    let install_negs: Vec<(&str, String, &str)> = vec![
+        (
+            "install-rev-removed",
+            ci_original.replacen(&format!(" --rev {rev}"), "", 1),
+            "must pin `--locked --git",
+        ),
+        (
+            "install-mutable-tag",
+            ci_original.replacen(&format!("--rev {rev}"), "--tag v2.0.0", 1),
+            "must pin `--locked --git",
+        ),
+        (
+            "install-locked-removed",
+            ci_original.replacen("cargo install --locked --force", "cargo install --force", 1),
+            "must pin `--locked --git",
+        ),
+        (
+            "install-step-removed",
+            ci_original.replacen(install_line, "run: echo skipped", 1),
+            "governance job must install `klaw-gov`",
+        ),
+    ];
+    for (label, mutated, want) in &install_negs {
+        assert_ne!(
+            *mutated, ci_original,
+            "NEG `{label}` mutation did not apply"
+        );
+        fs::write(p.join(".github/workflows/ci.yml"), mutated).unwrap();
+        let e = audit_supply_chain(&p);
+        assert!(
+            e.iter().any(|x| x.contains(want)),
+            "NEG `{label}` must fail install pin gate with `{want}`: {e:#?}"
+        );
+    }
+
+    // POS-4: 기준선 원복 시 다시 통과해야 함.
+    fs::write(p.join(".github/workflows/ci.yml"), &ci_original).unwrap();
+    let restored = audit_supply_chain(&p);
+    assert!(
+        restored.is_empty(),
+        "restored baseline must pass audit: {restored:#?}"
     );
 
     let _ = fs::remove_dir_all(&tmp_base);
