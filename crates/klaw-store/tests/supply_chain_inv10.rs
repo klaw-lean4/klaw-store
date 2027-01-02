@@ -2932,6 +2932,42 @@ fn inv10_ci_gov_cache_key_matches_rev_prefix_controls() {
             ),
             "malformed `with.key` mapping",
         ),
+        // M14 (validNB-2): top-level case-variant key inside a flow `with:` —
+        // the `fk.eq_ignore_ascii_case("key")` arm is the only detector; without
+        // it `Key: sneaky` is an unflagged flow item and the gate passes.
+        (
+            "flow-with-top-level-case-key",
+            ci_original.replacen(
+                gov_cache_with,
+                "        with: { key: klaw-gov-279ada60fc04, Key: sneaky }\n",
+                1,
+            ),
+            "malformed `with.key` mapping",
+        ),
+        // M12_sub1 (validNB-2): block-style `with:` child whose value is a flow
+        // mapping containing a key token — the `v_trim.starts_with('{') &&
+        // flow_contains_key_ci(v_trim)` arm is the only detector.
+        (
+            "block-with-flow-child-key-token",
+            ci_original.replacen(
+                gov_cache_with,
+                "        with:\n          key: klaw-gov-279ada60fc04\n          env: { Key: sneaky }\n",
+                1,
+            ),
+            "malformed `with.key` mapping",
+        ),
+        // M12_sub2 (validNB-2): key token only reachable through the depth-2+
+        // recursion of flow_contains_key_ci — dropping that recursion hides
+        // `Key: sneaky` nested two levels below the flow `with:`.
+        (
+            "flow-with-deep-nested-key-token",
+            ci_original.replacen(
+                gov_cache_with,
+                "        with: { key: klaw-gov-279ada60fc04, env: { inner: { Key: sneaky } } }\n",
+                1,
+            ),
+            "malformed `with.key` mapping",
+        ),
         (
             "key-outside-with",
             ci_original.replacen(gov_cache_with, "        key: klaw-gov-279ada60fc04\n", 1),
