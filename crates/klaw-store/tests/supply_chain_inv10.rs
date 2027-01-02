@@ -917,15 +917,41 @@ fn audit_klaw_gov_install(
     name: &str,
     line_no: usize,
     command: &str,
+    job: Option<&str>,
     klaw_gov_rev: &mut Option<String>,
     saw_install: &mut bool,
     errs: &mut Vec<String>,
 ) {
     let words: Vec<&str> = command.split_whitespace().collect();
     let is_cargo_install = words.first() == Some(&"cargo") && words.get(1) == Some(&"install");
-    if !is_cargo_install || !words.contains(&"klaw-gov") {
+    // A9b: `&&`/`;`/`|` 등으로 이어 붙인 두 번째 설치가 첫 번째 핀 뒤에 숨지 못하게
+    // 셸 연산자와 중복 `--rev`/`cargo` 토큰을 fail-closed 로 거부한다.
+    let has_shell_operator = ["&&", "||", ";", "|", "`", "$(", ">", "<", "\n"]
+        .iter()
+        .any(|op| command.contains(op))
+        || words.contains(&"&");
+    let rev_token_count = words
+        .iter()
+        .filter(|w| **w == "--rev" || w.starts_with("--rev="))
+        .count();
+    let cargo_token_count = words.iter().filter(|w| **w == "cargo").count();
+    if !is_cargo_install
+        || !words.contains(&"klaw-gov")
+        || has_shell_operator
+        || rev_token_count > 1
+        || cargo_token_count > 1
+    {
         errs.push(format!(
             "{name}:{line_no}: `cargo install ... klaw-gov` must run as a standalone simple command"
+        ));
+        return;
+    }
+    // A10: ci.yml 설치 단계는 governance job 안에 있어야 한다. check 등 다른 job 으로
+    // 옮기면 governance 러너에는 klaw-gov 가 없으므로 설치로 세지 않고 오류로 남긴다.
+    if name == "ci.yml" && job != Some("governance") {
+        errs.push(format!(
+            "{name}:{line_no}: `cargo install ... klaw-gov` must run in the `governance` job (found in job `{}`)",
+            job.unwrap_or("<unknown>")
         ));
         return;
     }
@@ -1527,6 +1553,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         let mut in_top_perm = false;
         let mut top_contents_read = false;
         let mut in_block_scalar: Option<usize> = None;
+        let mut block_continuation: Option<(usize, String)> = None;
         let mut uses_count = 0usize;
         let mut klaw_gov_rev: Option<String> = None;
         let mut saw_klaw_gov_install = false;
@@ -1540,9 +1567,41 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
             let indent = raw.len() - raw.trim_start_matches(' ').len();
             if let Some(b_indent) = in_block_scalar {
                 if raw.trim().is_empty() || indent > b_indent {
+                    // A8: block-scalar 본문을 통째로 건너뛰지 않고 `cargo install` 줄을
+                    // 같은 핀·job 검사를 거치게 한다. 백슬래시 연속 줄은 이어 붙인다.
+                    let t = raw.trim();
+                    if !t.starts_with('#') {
+                        let joined = match block_continuation.take() {
+                            Some((start_line, mut acc)) => {
+                                acc.push(' ');
+                                acc.push_str(t.trim_end_matches('\\').trim());
+                                Some((start_line, acc))
+                            }
+                            None if t.contains("cargo") => {
+                                Some((line_no, t.trim_end_matches('\\').trim().to_string()))
+                            }
+                            None => None,
+                        };
+                        if let Some((start_line, cmd)) = joined {
+                            if t.ends_with('\\') {
+                                block_continuation = Some((start_line, cmd));
+                            } else if cmd.contains("cargo") && cmd.contains("install") {
+                                audit_klaw_gov_install(
+                                    &name,
+                                    start_line,
+                                    &cmd,
+                                    current_job.as_deref(),
+                                    &mut klaw_gov_rev,
+                                    &mut saw_klaw_gov_install,
+                                    &mut errs,
+                                );
+                            }
+                        }
+                    }
                     continue;
                 }
                 in_block_scalar = None;
+                block_continuation = None;
             }
             let clean = strip_yaml_comment(raw).trim_end();
             let trimmed = clean.trim();
@@ -1746,6 +1805,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                             &name,
                             line_no,
                             &cmd,
+                            current_job.as_deref(),
                             &mut klaw_gov_rev,
                             &mut saw_klaw_gov_install,
                             &mut errs,
@@ -3070,6 +3130,56 @@ fn inv10_ci_gov_cache_key_matches_rev_prefix_controls() {
             ),
             "conflicting `klaw-gov` `--rev` pins",
         ),
+        (
+            // A8: block-scalar 안 두 번째 설치(다른 --rev)가 본문 스킵에 숨으면 안 됨.
+            "install-block-scalar-second",
+            ci_original.replacen(
+                install_line,
+                "run: |\n          cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov\n          cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 0123456789abcdef0123456789abcdef01234567 klaw-gov",
+                1,
+            ),
+            "conflicting `klaw-gov` `--rev` pins",
+        ),
+        (
+            // A8 연속 줄: 백슬래시로 쪼갠 두 번째 설치도 이어 붙여 검사해야 함.
+            "install-block-scalar-continuation-second",
+            ci_original.replacen(
+                install_line,
+                "run: |\n          cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov\n          cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec \\\n            --rev 0123456789abcdef0123456789abcdef01234567 klaw-gov",
+                1,
+            ),
+            "conflicting `klaw-gov` `--rev` pins",
+        ),
+        (
+            // A9b: `&&` 로 이어 붙인 두 번째 설치(다른 --rev)가 첫 핀 뒤에 숨으면 안 됨.
+            "install-chained-second",
+            ci_original.replacen(
+                install_line,
+                &format!(
+                    "{install_line} && cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 0123456789abcdef0123456789abcdef01234567 klaw-gov"
+                ),
+                1,
+            ),
+            "must run as a standalone simple command",
+        ),
+        (
+            // A10: 설치 단계를 check job 으로 옮기면 governance 설치로 세면 안 됨.
+            "install-moved-to-check-job",
+            ci_original
+                .replacen(
+                    &format!("      - name: Install klaw-gov\n        {install_line}\n"),
+                    "",
+                    1,
+                )
+                .replacen(
+                    "        run: bash scripts/check.sh\n",
+                    &format!(
+                        "        run: bash scripts/check.sh\n      - name: Install klaw-gov\n        {install_line}\n"
+                    ),
+                    1,
+                ),
+            "must run in the `governance` job",
+        ),
     ];
     for (label, mutated, want) in &install_negs {
         assert_ne!(
@@ -3083,6 +3193,20 @@ fn inv10_ci_gov_cache_key_matches_rev_prefix_controls() {
             "NEG `{label}` must fail install pin gate with `{want}`: {e:#?}"
         );
     }
+
+    // POS: block-scalar 안 단일 고정 설치(governance job)는 통과해야 함(A8 양성 대조).
+    let block_single = ci_original.replacen(
+        install_line,
+        "run: |\n          cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov",
+        1,
+    );
+    assert_ne!(block_single, ci_original);
+    fs::write(p.join(".github/workflows/ci.yml"), &block_single).unwrap();
+    let e_block = audit_supply_chain(&p);
+    assert!(
+        e_block.is_empty(),
+        "POS block-scalar single pinned install must pass audit: {e_block:#?}"
+    );
 
     // POS-4: 기준선 원복 시 다시 통과해야 함.
     fs::write(p.join(".github/workflows/ci.yml"), &ci_original).unwrap();
